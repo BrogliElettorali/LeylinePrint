@@ -7,7 +7,10 @@ use eframe::egui::{
 
 use std::time::{Duration, Instant};
 
-use crate::{App, CARD_H_MM, CARD_W_MM, CardEntry, HoverTarget, LooseArt, SlotSrc, open_file, theme};
+use crate::{
+    App, CARD_H_MM, CARD_W_MM, CardEntry, HoverTarget, LooseArt, SlotSrc, open_file, theme,
+};
+use leylineprint::mpcfill_groups;
 
 const CARD_GAP: f32 = 30.0;
 
@@ -35,7 +38,7 @@ pub fn add_dropped(app: &mut App, files: Vec<egui::DroppedFileHandle>) {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 app.log.push((true, format!("✓ {name}")));
-                app.loose.push(LooseArt { name, bytes });
+                app.loose.push(LooseArt { name, bytes, qty: 1 });
             }
             Err(e) => app.log.push((false, format!("read {name}: {e}"))),
         }
@@ -50,12 +53,16 @@ pub fn sidebar_area(app: &mut App, ctx: &egui::Context) {
     } else {
         16.0
     };
+    let screen = ctx.content_rect();
+    let w = theme::sidebar_width(screen.width());
+    // the card runs top to bottom even when its contents are short
+    let h = (screen.height() - top - theme::SIDEBAR_MARGIN).max(240.0);
     egui::Area::new(egui::Id::unique("inspector"))
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(theme::SIDEBAR_MARGIN, top))
         .show(ctx, |ui| {
-            ui.set_max_width(theme::SIDEBAR_WIDTH);
-            sidebar(app, ui);
+            ui.set_max_width(w);
+            sidebar(app, ui, w, h);
         });
 }
 
@@ -72,32 +79,47 @@ pub fn view_bar_area(app: &mut App, ctx: &egui::Context) {
 }
 
 /// The floating inspector: search, printing picker or deck, then actions.
-fn sidebar(app: &mut App, ui: &mut egui::Ui) {
+fn sidebar(app: &mut App, ui: &mut egui::Ui, w: f32, h: f32) {
     let p = theme::palette(ui.ctx());
     theme::card_frame(&p)
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.set_width(theme::SIDEBAR_WIDTH - 32.0);
+            ui.set_width(w - 32.0);
+            ui.set_min_height(h - 32.0);
 
         // Wordmark in New York; the only "logo" the app needs.
         ui.label(
-            egui::RichText::new("LeylinePrint")
-                .font(theme::serif(24.0))
+            egui::RichText::new("Leyline Print")
+                .font(theme::beleren(24.0))
                 .color(p.text),
         );
         ui.add_space(8.0);
 
         search_field(app, ui);
+        ui.add_space(6.0);
+        mpc_search_field(app, ui);
         ui.add_space(8.0);
 
         let picking = app.selected.is_some();
         let has_results = !app.query.is_empty()
             && (app.searching || !app.card_hits.is_empty() || !app.token_hits.is_empty());
+        let mpc_active = !app.mpc_query.is_empty()
+            && (app.mpc_searching || !app.mpc_hits.is_empty());
 
         if has_results {
             search_results(app, ui);
+        } else if mpc_active {
+            // fill the card down to the footer: panel height minus the
+            // content already laid out and the footer's reserve. Measure
+            // from the cursor: min_rect includes the forced min height.
+            let used = ui.cursor().min.y - ui.min_rect().top();
+            let flex_h = (h - 32.0 - used - 56.0).max(120.0);
+            mpc_results(app, ui, flex_h);
         } else if picking {
-            printing_picker(app, ui);
+            // grid fills the card above the stepper row and the footer
+            let used = ui.cursor().min.y - ui.min_rect().top();
+            let flex_h = (h - 32.0 - used - 100.0).max(120.0);
+            printing_picker(app, ui, flex_h);
         } else {
             deck_section(app, ui);
         }
@@ -112,6 +134,15 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui) {
 
 /// Rounded macOS search field with a painted magnifier and clear button.
 fn search_field(app: &mut App, ui: &mut egui::Ui) -> egui::Response {
+    search_box(app, ui, false)
+}
+
+/// Second search box: community artwork from the MPC Fill database.
+fn mpc_search_field(app: &mut App, ui: &mut egui::Ui) -> egui::Response {
+    search_box(app, ui, true)
+}
+
+fn search_box(app: &mut App, ui: &mut egui::Ui, mpc: bool) -> egui::Response {
     let p = theme::palette(ui.ctx());
     let (rect, bg_resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
@@ -126,46 +157,94 @@ fn search_field(app: &mut App, ui: &mut egui::Ui) -> egui::Response {
         Stroke::new(1.4, p.weak),
     );
 
-    let clear_w = if app.query.is_empty() { 8.0 } else { 30.0 };
+    let query_empty = if mpc {
+        app.mpc_query.is_empty()
+    } else {
+        app.query.is_empty()
+    };
+    let clear_w = if query_empty { 8.0 } else { 30.0 };
+    // singleline TextEdit lays its glyphs top-aligned, so the rect sits
+    // slightly low to optically centre the text in the 32px field
     let text_rect = Rect::from_min_max(
-        egui::pos2(rect.left() + 32.0, rect.top() + 6.0),
-        egui::pos2(rect.right() - clear_w, rect.bottom() - 6.0),
+        egui::pos2(rect.left() + 32.0, rect.top() + 7.0),
+        egui::pos2(rect.right() - clear_w, rect.bottom() - 5.0),
     );
-    let resp = ui.put(
-        text_rect,
-        egui::TextEdit::singleline(&mut app.query)
-            .id_salt("search_input")
-            .frame(egui::Frame::NONE)
-            .margin(Margin::ZERO)
-            .desired_width(f32::INFINITY)
-            .font(theme::sans(13.0))
-            .hint_text(egui::RichText::new("Search cards and tokens").color(p.weak)),
-    );
+    let hint = if mpc {
+        "Search MPC Fill artwork"
+    } else {
+        "Search cards and tokens"
+    };
+    let salt = if mpc { "mpc_search_input" } else { "search_input" };
+    let resp = if mpc {
+        ui.put(
+            text_rect,
+            egui::TextEdit::singleline(&mut app.mpc_query)
+                .id_salt(salt)
+                .frame(egui::Frame::NONE)
+                .margin(Margin::ZERO)
+                .desired_width(f32::INFINITY)
+                .font(theme::beleren(13.0))
+                .hint_text(
+                    egui::RichText::new(hint)
+                        .font(theme::beleren(13.0))
+                        .color(p.weak),
+                ),
+        )
+    } else {
+        ui.put(
+            text_rect,
+            egui::TextEdit::singleline(&mut app.query)
+                .id_salt(salt)
+                .frame(egui::Frame::NONE)
+                .margin(Margin::ZERO)
+                .desired_width(f32::INFINITY)
+                .font(theme::beleren(13.0))
+                .hint_text(
+                    egui::RichText::new(hint)
+                        .font(theme::beleren(13.0))
+                        .color(p.weak),
+                ),
+        )
+    };
 
     if bg_resp.clicked() {
         resp.request_focus();
     }
-    if resp.changed() && app.query.len() < 2 {
-        clear_results(app);
+    let query_len = if mpc {
+        app.mpc_query.len()
+    } else {
+        app.query.len()
+    };
+    if resp.changed() && query_len < 2 {
+        if mpc {
+            clear_mpc_results(app);
+        } else {
+            clear_results(app);
+        }
     }
-    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+    if !mpc && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
         resp.request_focus();
     }
     if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        clear_search(app);
+        if mpc {
+            clear_mpc_search(app);
+        } else {
+            clear_search(app);
+        }
         resp.surrender_focus();
     }
 
-    if !app.query.is_empty() {
+    if !query_empty {
         let close_rect = Rect::from_center_size(
             egui::pos2(rect.right() - 16.0, rect.center().y),
             egui::vec2(18.0, 18.0),
         );
-        let close = ui.interact(
-            close_rect,
-            ui.scope_id().with("search_clear"),
-            egui::Sense::click(),
-        );
+        let close_salt = if mpc {
+            "mpc_search_clear"
+        } else {
+            "search_clear"
+        };
+        let close = ui.interact(close_rect, ui.scope_id().with(close_salt), egui::Sense::click());
         let col = if close.hovered() { p.text } else { p.weak };
         if close.hovered() {
             ui.painter()
@@ -177,7 +256,11 @@ fn search_field(app: &mut App, ui: &mut egui::Ui) -> egui::Response {
         ui.painter()
             .line_segment([r.right_top(), r.left_bottom()], Stroke::new(1.4, col));
         if close.clicked() {
-            clear_search(app);
+            if mpc {
+                clear_mpc_search(app);
+            } else {
+                clear_search(app);
+            }
             resp.request_focus();
         }
         close.on_hover_text("Clear search");
@@ -196,6 +279,18 @@ fn clear_results(app: &mut App) {
 fn clear_search(app: &mut App) {
     app.query.clear();
     clear_results(app);
+}
+
+fn clear_mpc_results(app: &mut App) {
+    app.mpc_hits.clear();
+    app.mpc_group = None;
+    app.mpc_searching = false;
+}
+
+fn clear_mpc_search(app: &mut App) {
+    app.mpc_query.clear();
+    app.mpc_fired.clear();
+    clear_mpc_results(app);
 }
 
 fn search_results(app: &mut App, ui: &mut egui::Ui) {
@@ -235,7 +330,7 @@ fn search_results(app: &mut App, ui: &mut egui::Ui) {
                             ui.add(egui::Spinner::new().size(13.0).color(p.weak));
                             ui.label(
                                 egui::RichText::new("Searching…")
-                                    .font(theme::sans(12.0))
+                                    .font(theme::beleren(12.0))
                                     .color(p.weak),
                             );
                         });
@@ -249,6 +344,210 @@ fn search_results(app: &mut App, ui: &mut egui::Ui) {
             Some(o) => app.pick_token(&name, &o),
             None => app.pick_card(&name),
         }
+    }
+}
+
+/// MPC Fill art results, two stages like the Scryfall search: a vertical
+/// list of matching card names, then — on click — a horizontal strip of
+/// that card's artworks. Strip hovering shows the delayed big preview;
+/// clicking an artwork downloads it into the deck.
+fn mpc_results(app: &mut App, ui: &mut egui::Ui, flex_h: f32) {
+    let p = theme::palette(ui.ctx());
+    let mut picked_group: Option<String> = None;
+    let mut picked_art: Option<String> = None; // identifier
+    let mut hover_info: Option<(String, String, String)> = None;
+    let mut back = false;
+
+    // a group opened for an older search no longer matches any hit
+    let group = app
+        .mpc_group
+        .clone()
+        .filter(|g| app.mpc_hits.iter().any(|h| &h.searchq == g));
+
+    egui::Frame::new()
+        .fill(p.field)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(4, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if app.mpc_searching && app.mpc_hits.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(13.0).color(p.weak));
+                    ui.label(
+                        egui::RichText::new("Searching MPC Fill…")
+                            .font(theme::beleren(12.0))
+                            .color(p.weak),
+                    );
+                });
+            } else if let Some(g) = group {
+                let hits: Vec<_> = app
+                    .mpc_hits
+                    .iter()
+                    .filter(|h| h.searchq == g)
+                    .collect();
+
+                // header: card name, with a way back to the name list
+                ui.horizontal(|ui| {
+                    if let Some(first) = hits.first() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&first.name)
+                                    .font(theme::beleren(16.0))
+                                    .color(p.text),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::glyph_button(ui, theme::Glyph::Close, "Back to results").clicked()
+                        {
+                            back = true;
+                        }
+                    });
+                });
+                if !app.mpc_art_inflight.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(12.0).color(p.weak));
+                        ui.label(
+                            egui::RichText::new("Cropping artwork…")
+                                .font(theme::beleren(11.5))
+                                .color(p.weak),
+                        );
+                    });
+                }
+
+                // columns track the sidebar width: 3 small, 4 mid, 5 fullscreen
+                let avail = ui.available_width();
+                let cols = ((avail / 110.0).round() as usize).clamp(3, 5);
+                const GAP: f32 = 6.0;
+                let card_w = (avail - GAP * (cols as f32 - 1.0)) / cols as f32;
+                let thumb_h = card_w * 88.0 / 63.0;
+                let row_h = thumb_h + 30.0;
+
+                egui::ScrollArea::vertical()
+                    .id_salt("mpc_grid")
+                    .max_height(flex_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        // packed rows, not egui::Grid: Grid spreads columns
+                        // across the requested width and blew the spacing
+                        for row in hits.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = GAP;
+                                for hit in row {
+                                    let downloading =
+                                        app.mpc_art_inflight.contains(&hit.identifier);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(card_w, row_h),
+                                        egui::Sense::click(),
+                                    );
+                                    let hovered = resp.hovered();
+                                    if hovered || downloading {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(9),
+                                            p.hover,
+                                        );
+                                    }
+                                    let thumb =
+                                        Rect::from_min_size(rect.min, egui::vec2(card_w, thumb_h));
+                                    match app.mpc_thumbs.get(&hit.identifier) {
+                                        Some(tex) => {
+                                            ui.put(
+                                                thumb,
+                                                egui::Image::from_texture(tex)
+                                                    .fit_to_exact_size(thumb.size())
+                                                    .corner_radius(CornerRadius::same(5)),
+                                            );
+                                        }
+                                        None => {
+                                            ui.painter().rect_filled(
+                                                thumb,
+                                                CornerRadius::same(5),
+                                                p.field_hover,
+                                            );
+                                            if downloading {
+                                                ui.put(
+                                                    thumb,
+                                                    egui::Spinner::new()
+                                                        .size(12.0)
+                                                        .color(p.weak),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    let cap = Rect::from_min_max(
+                                        egui::pos2(rect.left(), thumb.bottom() + 3.0),
+                                        egui::pos2(rect.right(), rect.bottom()),
+                                    );
+                                    let cap_painter = ui.painter().with_clip_rect(cap);
+                                    cap_painter.text(
+                                        cap.left_top(),
+                                        Align2::LEFT_TOP,
+                                        &hit.name,
+                                        theme::beleren(10.0),
+                                        if hovered { p.text } else { p.weak },
+                                    );
+                                    cap_painter.text(
+                                        cap.left_top() + egui::vec2(0.0, 13.0),
+                                        Align2::LEFT_TOP,
+                                        &format!("{} · {}", hit.source, hit.dpi),
+                                        theme::beleren(9.5),
+                                        p.tertiary,
+                                    );
+                                    if hovered {
+                                        hover_info = Some((
+                                            hit.identifier.clone(),
+                                            hit.name.clone(),
+                                            format!("{} · {} DPI", hit.source, hit.dpi),
+                                        ));
+                                    }
+                                    if resp.clicked() {
+                                        picked_art = Some(hit.identifier.clone());
+                                    }
+                                }
+                            });
+                            ui.add_space(GAP);
+                        }
+                    });
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("mpc_groups")
+                    .max_height(flex_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for g in mpcfill_groups(&app.mpc_hits) {
+                            let meta = format!(
+                                "{} art{}",
+                                g.count,
+                                if g.count == 1 { "" } else { "s" }
+                            );
+                            if hit_row(ui, &g.name, &meta) {
+                                picked_group = Some(g.key);
+                            }
+                        }
+                    });
+            }
+        });
+
+    if back {
+        app.mpc_group = None;
+    }
+    if let Some(key) = picked_group {
+        app.mpc_group = Some(key);
+    }
+    if let Some((identifier, title, sub)) = hover_info {
+        app.hover_frame_target = Some(HoverTarget::Mpc(identifier));
+        app.hover_frame_meta = Some((title, sub));
+    }
+    if let Some(identifier) = picked_art
+        && let Some(hit) = app
+            .mpc_hits
+            .iter()
+            .find(|h| h.identifier == identifier)
+            .cloned()
+    {
+        app.pick_mpc_art(&hit);
     }
 }
 
@@ -267,7 +566,7 @@ fn hit_row(ui: &mut egui::Ui, title: &str, meta: &str) -> bool {
         egui::pos2(text_rect.left(), text_rect.center().y),
         Align2::LEFT_CENTER,
         title,
-        theme::sans(13.0),
+        theme::beleren(13.0),
         p.text,
     );
     if !meta.is_empty() {
@@ -275,7 +574,7 @@ fn hit_row(ui: &mut egui::Ui, title: &str, meta: &str) -> bool {
             egui::pos2(text_rect.right(), text_rect.center().y),
             Align2::RIGHT_CENTER,
             meta,
-            theme::sans(10.5),
+            theme::beleren(10.5),
             p.tertiary,
         );
     }
@@ -284,7 +583,7 @@ fn hit_row(ui: &mut egui::Ui, title: &str, meta: &str) -> bool {
 
 // ---------- printing picker ----------
 
-fn printing_picker(app: &mut App, ui: &mut egui::Ui) {
+fn printing_picker(app: &mut App, ui: &mut egui::Ui, flex_h: f32) {
     let p = theme::palette(ui.ctx());
     let mut cancel = false;
     let mut add: Option<(String, u32, Option<String>, Option<String>)> = None;
@@ -295,7 +594,7 @@ fn printing_picker(app: &mut App, ui: &mut egui::Ui) {
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(&sel.name)
-                        .font(theme::serif(18.0))
+                        .font(theme::beleren(18.0))
                         .color(p.text),
                 )
                 .truncate(),
@@ -313,7 +612,7 @@ fn printing_picker(app: &mut App, ui: &mut egui::Ui) {
                 ui.add(egui::Spinner::new().size(13.0).color(p.weak));
                 ui.label(
                     egui::RichText::new("Loading printings…")
-                        .font(theme::sans(12.0))
+                        .font(theme::beleren(12.0))
                         .color(p.weak),
                 );
             });
@@ -321,26 +620,32 @@ fn printing_picker(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(2.0);
             ui.label(
                 egui::RichText::new("Choose a printing")
-                    .font(theme::sans(11.0))
+                    .font(theme::beleren(11.0))
                     .color(p.weak),
             );
             ui.add_space(2.0);
 
-            const TW: f32 = 66.0;
-            const TH: f32 = 92.0;
-            const CARD_W: f32 = 76.0;
+            // same grid as the MPC Fill results: columns track the width,
+            // packed rows, scroll down for the rest
+            let avail = ui.available_width();
+            let cols = ((avail / 110.0).round() as usize).clamp(3, 5);
+            const GAP: f32 = 6.0;
+            let card_w = (avail - GAP * (cols as f32 - 1.0)) / cols as f32;
+            let thumb_h = card_w * 88.0 / 63.0;
+            let row_h = thumb_h + 30.0;
             let mut toggle: Option<String> = None;
-            egui::ScrollArea::horizontal()
+            egui::ScrollArea::vertical()
                 .id_salt("printings")
-                .max_height(TH + 38.0)
+                .max_height(flex_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for pr in sel.printings.iter() {
+                    for row in sel.printings.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = GAP;
+                            for pr in row {
                             let selected = sel.pick_coll.as_deref() == Some(pr.coll.as_str());
                             let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(CARD_W, TH + 34.0),
+                                egui::vec2(card_w, row_h),
                                 egui::Sense::click(),
                             );
                             let hovered = resp.hovered();
@@ -351,10 +656,7 @@ fn printing_picker(app: &mut App, ui: &mut egui::Ui) {
                                     if selected { p.accent_soft } else { p.hover },
                                 );
                             }
-                            let thumb = Rect::from_min_size(
-                                rect.min + egui::vec2((CARD_W - TW) / 2.0, 4.0),
-                                egui::vec2(TW, TH),
-                            );
+                            let thumb = Rect::from_min_size(rect.min, egui::vec2(card_w, thumb_h));
                             match sel.thumbs.get(&pr.coll) {
                                 Some(tex) => {
                                     ui.put(
@@ -371,7 +673,7 @@ fn printing_picker(app: &mut App, ui: &mut egui::Ui) {
                                         thumb.center(),
                                         Align2::CENTER_CENTER,
                                         &pr.set_name,
-                                        theme::sans(10.0),
+                                        theme::beleren(10.0),
                                         p.weak,
                                     );
                                 }
@@ -394,7 +696,7 @@ fn printing_picker(app: &mut App, ui: &mut egui::Ui) {
                                 cap.left_top(),
                                 Align2::LEFT_TOP,
                                 &pr.set_name,
-                                theme::sans(10.0),
+                                theme::beleren(10.0),
                                 if selected { p.text } else { p.weak },
                             );
                             let sub = if pr.year > 0 {
@@ -406,7 +708,7 @@ fn printing_picker(app: &mut App, ui: &mut egui::Ui) {
                                 cap.left_top() + egui::vec2(0.0, 13.0),
                                 Align2::LEFT_TOP,
                                 sub,
-                                theme::sans(9.5),
+                                theme::beleren(9.5),
                                 p.tertiary,
                             );
                             if hovered {
@@ -424,8 +726,10 @@ fn printing_picker(app: &mut App, ui: &mut egui::Ui) {
                             if resp.clicked() {
                                 toggle = Some(pr.coll.clone());
                             }
-                        }
-                    });
+                            }
+                        });
+                        ui.add_space(GAP);
+                    }
                 });
             if let Some(coll) = toggle {
                 sel.pick_coll = Some(coll);
@@ -485,7 +789,7 @@ fn qty_stepper(ui: &mut egui::Ui, qty: &mut u32) {
                     rect.center(),
                     Align2::CENTER_CENTER,
                     qty.to_string(),
-                    theme::sans(11.5),
+                    theme::beleren(11.5),
                     p.text,
                 );
                 if theme::glyph_button(ui, theme::Glyph::Plus, "One more").clicked() {
@@ -502,6 +806,7 @@ struct DeckActions {
     qty: Option<(usize, u32)>,
     remove: Option<(usize, bool)>,
     loose: Option<usize>,
+    loose_set: Option<(usize, u32)>,
 }
 
 fn deck_section(app: &mut App, ui: &mut egui::Ui) {
@@ -511,13 +816,13 @@ fn deck_section(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("Deck")
-                .font(theme::sans(13.0))
+                .font(theme::beleren(13.0))
                 .color(p.text),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(format!("{total} card{}", if total == 1 { "" } else { "s" }))
-                    .font(theme::sans(11.0))
+                    .font(theme::beleren(11.0))
                     .color(p.weak),
             );
         });
@@ -529,13 +834,13 @@ fn deck_section(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(10.0);
         ui.label(
             egui::RichText::new("Nothing on the sheet yet.")
-                .font(theme::serif_italic(15.0))
+                .font(theme::beleren(15.0))
                 .color(p.weak),
         );
         ui.add_space(3.0);
         ui.label(
             egui::RichText::new("Search above, or import a deck list.")
-                .font(theme::sans(11.5))
+                .font(theme::beleren(11.5))
                 .color(p.tertiary),
         );
         ui.add_space(10.0);
@@ -556,7 +861,7 @@ fn deck_section(app: &mut App, ui: &mut egui::Ui) {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new("Artwork")
-                            .font(theme::sans(11.0))
+                            .font(theme::beleren(11.0))
                             .color(p.weak),
                     );
                     ui.add_space(1.0);
@@ -581,6 +886,11 @@ fn deck_section(app: &mut App, ui: &mut egui::Ui) {
         del.insert(idx, if all { qty } else { 1 });
         app.apply_removals(&del, &[]);
     }
+    if let Some((idx, q)) = actions.loose_set
+        && let Some(a) = app.loose.get_mut(idx)
+    {
+        a.qty = q.max(1);
+    }
     if let Some(i) = actions.loose {
         app.apply_removals(&std::collections::HashMap::new(), &[i]);
     }
@@ -599,6 +909,9 @@ fn deck_row(ui: &mut egui::Ui, entry: &CardEntry, idx: usize, actions: &mut Deck
     let inner = rect.shrink2(egui::vec2(6.0, 3.0));
     ui.scope_builder(
         egui::UiBuilder::new()
+            // without a salt every row shares the parent id and the ×
+            // widgets collide: dead clicks and flickering hover
+            .id_salt(("deck_row", idx))
             .max_rect(inner)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
@@ -622,7 +935,7 @@ fn deck_row(ui: &mut egui::Ui, entry: &CardEntry, idx: usize, actions: &mut Deck
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(&entry.name)
-                                .font(theme::sans(12.5))
+                                .font(theme::beleren(12.5))
                                 .color(p.text),
                         )
                         .truncate(),
@@ -650,7 +963,7 @@ fn deck_row(ui: &mut egui::Ui, entry: &CardEntry, idx: usize, actions: &mut Deck
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(meta)
-                                .font(theme::sans(10.0))
+                                .font(theme::beleren(10.0))
                                 .color(p.weak),
                         )
                         .truncate(),
@@ -658,12 +971,8 @@ fn deck_row(ui: &mut egui::Ui, entry: &CardEntry, idx: usize, actions: &mut Deck
                 },
             );
 
-            if hovered {
-                if theme::glyph_button(ui, theme::Glyph::Close, "Remove all copies").clicked() {
-                    actions.remove = Some((idx, true));
-                }
-            } else {
-                let _ = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+            if theme::glyph_button(ui, theme::Glyph::Close, "Remove all copies").clicked() {
+                actions.remove = Some((idx, true));
             }
         },
     );
@@ -749,18 +1058,35 @@ fn paint_mini_glyph(
 
 fn loose_row(ui: &mut egui::Ui, art: &LooseArt, idx: usize, actions: &mut DeckActions) {
     let p = theme::palette(ui.ctx());
+    // same chrome as a deck row: height, hover fill, remove button
     let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::hover());
-    let hovered = resp.hovered();
-    if hovered {
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), egui::Sense::hover());
+    if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(8), p.hover);
     }
     ui.scope_builder(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(6.0, 2.0)))
+            .id_salt(("loose_row", idx))
+            .max_rect(rect.shrink2(egui::vec2(6.0, 3.0)))
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
+            // same quantity stepper as deck rows
+            let (minus, plus, edit) = mini_stepper(ui, art.qty);
+            if minus {
+                if art.qty <= 1 {
+                    actions.loose = Some(idx);
+                } else {
+                    actions.loose_set = Some((idx, art.qty - 1));
+                }
+            }
+            if plus {
+                actions.loose_set = Some((idx, art.qty + 1));
+            }
+            if let Some(q) = edit {
+                actions.loose_set = Some((idx, q));
+            }
+
             // small painted image swatch
             let (sw, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
             let sp = theme::palette(ui.ctx());
@@ -798,16 +1124,13 @@ fn loose_row(ui: &mut egui::Ui, art: &LooseArt, idx: usize, actions: &mut DeckAc
                 egui::vec2(name_w, 20.0),
                 egui::Label::new(
                     egui::RichText::new(&art.name)
-                        .font(theme::sans(12.0))
+                        .font(theme::beleren(12.5))
                         .color(p.text),
                 )
                 .truncate(),
             );
-            if hovered {
-                let removed = theme::glyph_button(ui, theme::Glyph::Close, "Remove artwork");
-                if removed.clicked() {
-                    actions.loose = Some(idx);
-                }
+            if theme::glyph_button(ui, theme::Glyph::Close, "Remove artwork").clicked() {
+                actions.loose = Some(idx);
             }
         },
     );
@@ -821,7 +1144,7 @@ fn footer(app: &mut App, ui: &mut egui::Ui) {
     if let Some((done, total)) = app.import_progress {
         ui.label(
             egui::RichText::new(format!("Importing {done} of {total}…"))
-                .font(theme::sans(11.0))
+                .font(theme::beleren(11.0))
                 .color(p.weak),
         );
         ui.add_space(3.0);
@@ -851,7 +1174,7 @@ fn footer(app: &mut App, ui: &mut egui::Ui) {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(clean)
-                                    .font(theme::sans(11.0))
+                                    .font(theme::beleren(11.0))
                                     .color(color),
                             )
                             .truncate(),
@@ -871,7 +1194,7 @@ fn footer(app: &mut App, ui: &mut egui::Ui) {
                 ui.set_width(292.0);
                 ui.label(
                     egui::RichText::new("Activity")
-                        .font(theme::serif(16.0))
+                        .font(theme::beleren(16.0))
                         .color(p.text),
                 );
                 ui.add_space(4.0);
@@ -899,7 +1222,7 @@ fn footer(app: &mut App, ui: &mut egui::Ui) {
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(text)
-                                            .font(theme::sans(11.0))
+                                            .font(theme::beleren(11.0))
                                             .color(if *entry_ok { p.weak } else { p.err }),
                                     )
                                     .wrap(),
@@ -911,7 +1234,7 @@ fn footer(app: &mut App, ui: &mut egui::Ui) {
     } else {
         ui.label(
             egui::RichText::new("Drop card images anywhere in the window.")
-                .font(theme::sans(11.0))
+                .font(theme::beleren(11.0))
                 .color(p.tertiary),
         );
     }
@@ -984,7 +1307,7 @@ fn view_bar(app: &mut App, ui: &mut egui::Ui) {
             .add(
                 egui::Button::new(
                     egui::RichText::new(label)
-                        .font(theme::sans(11.0))
+                        .font(theme::beleren(11.0))
                         .color(p.weak),
                 )
                 .frame(false)
@@ -1087,7 +1410,7 @@ pub fn canvas(app: &mut App, ui: &mut egui::Ui) {
     let slots = app.layout.slots();
     let (pw_mm, ph_mm) = app.layout.page();
 
-    let left = theme::SIDEBAR_MARGIN + theme::SIDEBAR_WIDTH + 16.0;
+    let left = theme::SIDEBAR_MARGIN + theme::sidebar_width(full.width()) + 16.0;
     let visible_w = (full.width() - left - 24.0).max(160.0);
 
     if all.is_empty() {
@@ -1191,12 +1514,12 @@ fn page_header(
             |ui| {
                 ui.label(
                     egui::RichText::new(format!("Page {}", page + 1))
-                        .font(theme::serif(13.0))
+                        .font(theme::beleren(13.0))
                         .color(p.weak),
                 );
                 ui.label(
                     egui::RichText::new(format!("of {pages}"))
-                        .font(theme::sans(10.5))
+                        .font(theme::beleren(10.5))
                         .color(p.tertiary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1366,14 +1689,14 @@ fn empty_state(app: &mut App, ui: &mut egui::Ui, left: f32, width: f32, full: Re
         center,
         Align2::CENTER_CENTER,
         "The sheet is empty",
-        theme::serif(31.0),
+        theme::beleren(31.0),
         p.text,
     );
     painter.text(
         center + egui::vec2(0.0, 30.0),
         Align2::CENTER_CENTER,
         "Search for a card, import a deck list, or drop artwork into the window.",
-        theme::sans(13.0),
+        theme::beleren(13.0),
         p.weak,
     );
 
@@ -1408,8 +1731,10 @@ fn slot_sources(app: &App) -> Vec<SlotSrc> {
             }
         }
     }
-    for i in 0..app.loose.len() {
-        all.push(SlotSrc::Loose(i));
+    for (i, art) in app.loose.iter().enumerate() {
+        for _ in 0..art.qty {
+            all.push(SlotSrc::Loose(i));
+        }
     }
     all
 }
@@ -1516,7 +1841,7 @@ pub fn import_window(app: &mut App, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("Import a deck list")
-                        .font(theme::serif(22.0))
+                        .font(theme::beleren(22.0))
                         .color(p.text),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1528,7 +1853,7 @@ pub fn import_window(app: &mut App, ctx: &egui::Context) {
             ui.add_space(2.0);
             ui.label(
                 egui::RichText::new("Paste a Moxfield export or a plain list — one card per line.")
-                    .font(theme::sans(12.0))
+                    .font(theme::beleren(12.0))
                     .color(p.weak),
             );
             ui.add_space(10.0);
@@ -1546,7 +1871,7 @@ pub fn import_window(app: &mut App, ctx: &egui::Context) {
                                 egui::TextEdit::multiline(&mut app.import_text)
                                     .frame(egui::Frame::NONE)
                                     .margin(Margin::ZERO)
-                                    .font(theme::sans(12.5))
+                                    .font(theme::beleren(12.5))
                                     .desired_width(f32::INFINITY)
                                     .hint_text(
                                         egui::RichText::new(
@@ -1626,8 +1951,11 @@ pub fn hover_preview(app: &mut App, ctx: &egui::Context) {
         return;
     }
 
-    if let HoverTarget::Printing(ref coll) = target {
+    if let HoverTarget::Printing(coll) = &target {
         app.fetch_preview(coll);
+    }
+    if let HoverTarget::Mpc(identifier) = &target {
+        app.fetch_mpc_preview(identifier);
     }
 
     let tex: Option<egui::TextureHandle> = match &target {
@@ -1637,6 +1965,11 @@ pub fn hover_preview(app: &mut App, ctx: &egui::Context) {
                 .or_else(|| sel.thumbs.get(coll))
                 .cloned()
         }),
+        HoverTarget::Mpc(identifier) => app
+            .mpc_previews
+            .get(identifier)
+            .or_else(|| app.mpc_thumbs.get(identifier))
+            .cloned(),
         HoverTarget::Sheet(key) => app.tex_cache.get(key).cloned(),
     };
 
@@ -1653,8 +1986,11 @@ pub fn hover_preview(app: &mut App, ctx: &egui::Context) {
 
     let screen = ctx.content_rect();
     let desired = match &target {
-        HoverTarget::Printing(_) => {
-            egui::pos2(theme::SIDEBAR_MARGIN + theme::SIDEBAR_WIDTH + 12.0, app.hover_pos.y - card_h * 0.45)
+        HoverTarget::Printing(_) | HoverTarget::Mpc(_) => {
+            egui::pos2(
+                theme::SIDEBAR_MARGIN + theme::sidebar_width(screen.width()) + 12.0,
+                app.hover_pos.y - card_h * 0.45,
+            )
         }
         HoverTarget::Sheet(_) => {
             let mut x = app.hover_pos.x + 20.0;
@@ -1688,7 +2024,7 @@ pub fn hover_preview(app: &mut App, ctx: &egui::Context) {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(title)
-                                    .font(theme::sans(12.0))
+                                    .font(theme::beleren(12.0))
                                     .color(p.text),
                             )
                             .truncate(),
@@ -1696,7 +2032,7 @@ pub fn hover_preview(app: &mut App, ctx: &egui::Context) {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(sub)
-                                    .font(theme::sans(10.5))
+                                    .font(theme::beleren(10.5))
                                     .color(p.weak),
                             )
                             .truncate(),

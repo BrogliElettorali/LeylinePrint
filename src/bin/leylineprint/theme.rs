@@ -15,6 +15,12 @@ pub const CONTROL_RADIUS: u8 = 10;
 pub const SIDEBAR_WIDTH: f32 = 348.0;
 pub const SIDEBAR_MARGIN: f32 = 16.0;
 
+/// Inspector width scales with the window so it stays proportionate when
+/// fullscreen, capped so it never eats the sheet area.
+pub fn sidebar_width(screen_w: f32) -> f32 {
+    (screen_w * 0.35).clamp(SIDEBAR_WIDTH, 620.0)
+}
+
 /// Colors for widgets that paint outside egui's own visuals (list rows, cards,
 /// paper, status lines). Derived from the currently active OS appearance.
 pub struct Palette {
@@ -113,17 +119,10 @@ pub fn palette(ctx: &egui::Context) -> Palette {
 
 // ---------- type ----------
 
-pub fn sans(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Proportional)
-}
-
-/// New York, Apple's editorial serif, for display type and page labels.
-pub fn serif(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("serif".into()))
-}
-
-pub fn serif_italic(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("serif-italic".into()))
+/// Display type: Beleren Bold, the MTG-flavoured face bundled with the app
+/// (fonts/Beleren2016-Bold.ttf, © Wizards of the Coast, non-commercial use).
+pub fn beleren(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("beleren".into()))
 }
 
 // ---------- surfaces ----------
@@ -170,7 +169,7 @@ pub fn primary_button(ctx: &egui::Context, label: &str, enabled: bool) -> egui::
     } else {
         (p.field, p.tertiary)
     };
-    egui::Button::new(egui::RichText::new(label).font(sans(12.5)).color(color))
+    egui::Button::new(egui::RichText::new(label).font(beleren(12.5)).color(color))
         .fill(fill)
         .corner_radius(CornerRadius::same(14))
         .stroke(Stroke::NONE)
@@ -180,7 +179,7 @@ pub fn primary_button(ctx: &egui::Context, label: &str, enabled: bool) -> egui::
 /// Neutral, glassy secondary action.
 pub fn secondary_button(ctx: &egui::Context, label: &str) -> egui::Button<'static> {
     let p = palette(ctx);
-    egui::Button::new(egui::RichText::new(label).font(sans(12.5)).color(p.text))
+    egui::Button::new(egui::RichText::new(label).font(beleren(12.5)).color(p.text))
         .fill(p.field)
         .corner_radius(CornerRadius::same(14))
         .stroke(Stroke::NONE)
@@ -188,7 +187,7 @@ pub fn secondary_button(ctx: &egui::Context, label: &str) -> egui::Button<'stati
 }
 
 pub fn text_button<'a>(_ctx: &egui::Context, label: &'a str, color: Color32) -> egui::Button<'a> {
-    egui::Button::new(egui::RichText::new(label).font(sans(12.0)).color(color)).frame(false)
+    egui::Button::new(egui::RichText::new(label).font(beleren(12.0)).color(color)).frame(false)
 }
 
 /// Small square hit target that paints a plus/minus/close glyph.
@@ -330,34 +329,18 @@ pub fn apply(ctx: &egui::Context) {
     } else {
         vec!["Ubuntu-Light".to_owned()]
     };
-    let serif_family = FontFamily::Name("serif".into());
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/NewYork.ttf") {
-        fonts.font_data.insert(
-            "new-york".to_owned(),
-            egui::FontData::from_owned(bytes).into(),
-        );
-        let mut fam = vec!["new-york".to_owned()];
-        fam.extend(fallback.iter().cloned());
-        fonts.families.insert(serif_family.clone(), fam);
-    } else {
-        fonts
-            .families
-            .insert(serif_family.clone(), fallback.clone());
-    }
-    let serif_italic_family = FontFamily::Name("serif-italic".into());
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/NewYorkItalic.ttf") {
-        fonts.font_data.insert(
-            "new-york-italic".to_owned(),
-            egui::FontData::from_owned(bytes).into(),
-        );
-        let mut fam = vec!["new-york-italic".to_owned()];
-        fam.extend(fallback.iter().cloned());
-        fonts.families.insert(serif_italic_family.clone(), fam);
-    } else {
-        fonts
-            .families
-            .insert(serif_italic_family.clone(), fallback.clone());
-    }
+    // Beleren ships with the binary, so display type is identical everywhere.
+    // The face sits optically high inside egui's row boxes; nudge the glyphs
+    // down without touching layout so text centres in fields and buttons.
+    let beleren_family = FontFamily::Name("beleren".into());
+    let mut beleren_data =
+        egui::FontData::from_owned(include_bytes!("../../../fonts/Beleren2016-Bold.ttf").to_vec());
+    beleren_data.tweak.y_offset_factor = 0.15;
+    fonts.font_data.insert("beleren-bold".to_owned(), beleren_data.into());
+    let mut fam = vec!["beleren-bold".to_owned()];
+    fam.extend(fallback.iter().cloned());
+    fonts.families.insert(beleren_family.clone(), fam);
+
     ctx.set_fonts(fonts);
 
     let d = dark_palette();
@@ -372,11 +355,11 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.interact_size = egui::vec2(s.spacing.interact_size.x, 24.0);
         s.spacing.scroll.bar_width = 8.0;
         s.spacing.scroll.floating = true;
-        s.text_styles.insert(egui::TextStyle::Heading, sans(20.0));
-        s.text_styles.insert(egui::TextStyle::Body, sans(13.0));
-        s.text_styles.insert(egui::TextStyle::Button, sans(12.5));
-        s.text_styles.insert(egui::TextStyle::Small, sans(11.0));
-        s.text_styles.insert(egui::TextStyle::Monospace, sans(12.0));
+        s.text_styles.insert(egui::TextStyle::Heading, beleren(20.0));
+        s.text_styles.insert(egui::TextStyle::Body, beleren(13.0));
+        s.text_styles.insert(egui::TextStyle::Button, beleren(12.5));
+        s.text_styles.insert(egui::TextStyle::Small, beleren(11.0));
+        s.text_styles.insert(egui::TextStyle::Monospace, beleren(12.0));
         s.interaction.tooltip_delay = 0.35;
     });
 }

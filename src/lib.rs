@@ -726,6 +726,220 @@ fn parse_deck_line(line: &str) -> Option<DeckLine> {
     })
 }
 
+// ---------- MPC Fill community art ----------
+
+const MPC_BASE: &str = "https://mpcfill.com";
+/// CDN in front of the Google Drive sources: `small`/`large` thumbnails and
+/// `full` for the original file.
+const MPC_CDN: &str = "https://cdn.mpcautofill.com/images/google_drive";
+
+/// MPC Fill files run to tens of MB, so downloads get their own, longer-lived
+/// client than the 15s shared one.
+static MPC_HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(120)))
+        .build()
+        .into()
+});
+
+static MPC_SOURCES_CACHE: LazyLock<Mutex<Option<Vec<(u32, bool)>>>> =
+    LazyLock::new(|| Mutex::new(None));
+static MPC_SEARCH_CACHE: LazyLock<Mutex<HashMap<String, Vec<MpcHit>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// One artwork file in the MPC Fill database.
+#[derive(Debug, Clone)]
+pub struct MpcHit {
+    pub name: String,
+    pub source: String,
+    pub dpi: u32,
+    /// Google Drive file id, unique across the whole database.
+    pub identifier: String,
+    /// Indexed card name the artwork belongs to (mpcfill's `searchq`);
+    /// variants like "Counterspell (STA)" share their card's key.
+    pub searchq: String,
+    /// CDN thumbnail URL (small size).
+    pub thumb: String,
+    /// CDN URL of the large preview, for the hover card.
+    pub large: String,
+    /// CDN URL of the original file.
+    pub full: String,
+}
+
+fn mpc_get(path: &str) -> Result<serde_json::Value, String> {
+    let resp = HTTP
+        .get(&format!("{MPC_BASE}{path}"))
+        .header("User-Agent", UA)
+        .call()
+        .map_err(map_err)?;
+    let text = resp.into_body().read_to_string().map_err(map_err)?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+fn mpc_post(path: &str, payload: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let resp = HTTP
+        .post(&format!("{MPC_BASE}{path}"))
+        .header("User-Agent", UA)
+        .send_json(payload.clone())
+        .map_err(map_err)?;
+    let text = resp.into_body().read_to_string().map_err(map_err)?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+/// All source ids with searching enabled, fetched once from the backend.
+fn mpc_sources() -> Result<Vec<(u32, bool)>, String> {
+    if let Some(cached) = MPC_SOURCES_CACHE.lock().unwrap().clone() {
+        return Ok(cached);
+    }
+    let resp = mpc_get("/2/sources/")?;
+    let mut out: Vec<(u32, bool)> = resp["results"]
+        .as_object()
+        .ok_or("bad MPC Fill sources response")?
+        .values()
+        .filter_map(|s| s["pk"].as_u64().map(|pk| (pk as u32, true)))
+        .collect();
+    out.sort_by_key(|(pk, _)| *pk);
+    if out.is_empty() {
+        return Err("no MPC Fill sources".to_string());
+    }
+    *MPC_SOURCES_CACHE.lock().unwrap() = Some(out.clone());
+    Ok(out)
+}
+
+/// Search the MPC Fill art database by name. Mirrors the payload the mpcfill.com
+/// frontend sends; `maximumSize` is in megabytes — huge values make the backend's
+/// Elasticsearch query fail outright.
+pub fn mpcfill_search(q: &str) -> Result<Vec<MpcHit>, String> {
+    let q = q.trim();
+    let key = q.to_ascii_lowercase();
+    if let Some(cached) = MPC_SEARCH_CACHE.lock().unwrap().get(&key).cloned() {
+        return Ok(cached);
+    }
+    let payload = serde_json::json!({
+        "sortBy": "nameAscending",
+        "query": q,
+        "cardTypes": [],
+        "pageStart": 0,
+        "pageSize": 100,
+        "searchSettings": {
+            "searchTypeSettings": {"fuzzySearch": true, "filterCardbacks": false},
+            "sourceSettings": {"sources": mpc_sources()?},
+            "filterSettings": {
+                "minimumDPI": 0,
+                "maximumDPI": 1500,
+                "maximumSize": 30,
+                "languages": [],
+                "includesTags": [],
+                "excludesTags": ["NSFW"]
+            }
+        }
+    });
+    let resp = mpc_post("/2/exploreSearch/", &payload)?;
+    let mut out = Vec::new();
+    for c in resp["cards"].as_array().ok_or("bad MPC Fill response")? {
+        let Some(identifier) = c["identifier"].as_str() else {
+            continue;
+        };
+        let name = c["name"].as_str().unwrap_or("?").to_string();
+        out.push(MpcHit {
+            name: name.clone(),
+            source: c["sourceName"]
+                .as_str()
+                .or_else(|| c["source"].as_str())
+                .unwrap_or("?")
+                .to_string(),
+            dpi: c["dpi"].as_u64().unwrap_or(0) as u32,
+            identifier: identifier.to_string(),
+            searchq: c["searchq"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| name.to_lowercase()),
+            thumb: format!("{MPC_CDN}/small/{identifier}.jpg"),
+            large: format!("{MPC_CDN}/large/{identifier}.jpg"),
+            full: format!("{MPC_CDN}/full/{identifier}.jpg"),
+        });
+    }
+    MPC_SEARCH_CACHE.lock().unwrap().insert(key, out.clone());
+    Ok(out)
+}
+
+/// One card in the MPC Fill results: a name with its artwork count.
+#[derive(Debug, Clone)]
+pub struct MpcGroup {
+    /// Group key: the indexed name (`searchq`) shared by all its artworks.
+    pub key: String,
+    /// Display name of the alphabetically first artwork.
+    pub name: String,
+    /// How many artworks this card has.
+    pub count: usize,
+}
+
+/// Group hits by indexed name, in order of first appearance (hits arrive
+/// sorted by name, so groups come out alphabetically).
+pub fn mpcfill_groups(hits: &[MpcHit]) -> Vec<MpcGroup> {
+    let mut out: Vec<MpcGroup> = Vec::new();
+    for h in hits {
+        match out.iter_mut().find(|g| g.key == h.searchq) {
+            Some(g) => g.count += 1,
+            None => out.push(MpcGroup {
+                key: h.searchq.clone(),
+                name: h.name.clone(),
+                count: 1,
+            }),
+        }
+    }
+    out
+}
+
+/// Default output size of MPCFILL_Edge_remover (JohnnyEch0/MPCFILL_Edge_remover).
+const MPC_TRIM_W: u32 = 1490;
+const MPC_TRIM_H: u32 = 2080;
+
+/// Strip the MPC Fill bleed border and normalise the size, reproducing
+/// MPCFILL_Edge_remover's default pass: crop a margin of
+/// `round(0.12 * min(w/2.72, h/3.7))` off every side, then resize to
+/// 1490×2080 with a Lanczos filter.
+pub fn mpcfill_trim(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let (w, h) = (img.width(), img.height());
+    let c = (0.12f32 * ((w as f32) / 2.72).min((h as f32) / 3.7)).round() as u32;
+    if 2 * c >= w || 2 * c >= h {
+        return Err("image too small to trim".to_string());
+    }
+    let img = img.crop_imm(c, c, w - 2 * c, h - 2 * c);
+    let img = img.resize_exact(
+        MPC_TRIM_W,
+        MPC_TRIM_H,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Download the original file of an MPC Fill hit and trim its bleed border
+/// (see `mpcfill_trim`); the trimmed bytes are cached locally.
+pub fn mpcfill_download(hit: &MpcHit) -> Result<Vec<u8>, String> {
+    let id = format!("mpc-trim-{}", hit.identifier);
+    let cache = PathBuf::from("cache").join(format!("{id}.png"));
+    if cache.exists() {
+        return Ok(fs::read(&cache).map_err(|e| e.to_string())?);
+    }
+    let buf = MPC_HTTP
+        .get(&hit.full)
+        .header("User-Agent", UA)
+        .call()
+        .map_err(map_err)?
+        .into_body()
+        .read_to_vec()
+        .map_err(map_err)?;
+    let trimmed = mpcfill_trim(&buf)?;
+    fs::create_dir_all("cache").map_err(|e| e.to_string())?;
+    fs::write(&cache, &trimmed).map_err(|e| e.to_string())?;
+    Ok(trimmed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,12 +1038,36 @@ mod tests {
             coll: coll.into(),
             artist: String::new(),
             thumb: String::new(),
+            preview: String::new(),
             year,
         };
         let mut v = vec![mk("10", 2019), mk("2", 2023), mk("1", 2023), mk("5", 0)];
         sort_printings(&mut v);
         let order: Vec<&str> = v.iter().map(|p| p.coll.as_str()).collect();
         assert_eq!(order, ["1", "2", "10", "5"]);
+    }
+
+    #[test]
+    fn mpcfill_trim_crops_bleed_and_resizes() {
+        // 272×370 → margin c = round(0.12 * min(272/2.72, 370/3.7)) = 12:
+        // a black 12px bleed border around a white interior must vanish,
+        // and the output must land on the edge remover's default size.
+        let mut img = image::RgbaImage::from_pixel(272, 370, image::Rgba([0, 0, 0, 255]));
+        for y in 12..358 {
+            for x in 12..260 {
+                img.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let out = mpcfill_trim(&png).expect("trim failed");
+        let decoded = image::load_from_memory(&out).expect("decode failed");
+        assert_eq!(decoded.width(), MPC_TRIM_W);
+        assert_eq!(decoded.height(), MPC_TRIM_H);
+        // every surviving pixel comes from the white interior
+        assert!(decoded.to_rgba8().pixels().all(|p| p[0] == 255));
     }
 
     #[test]

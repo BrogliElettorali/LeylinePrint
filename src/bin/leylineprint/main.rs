@@ -18,8 +18,8 @@ use std::{
 
 use eframe::egui::{self, TextureHandle};
 use leylineprint::{
-    SheetLayout, TokenHit, autocomplete, card_faces, download, parse_deck_lines, printings,
-    printings_by_oracle, resolve_batch, token_search,
+    MpcHit, SheetLayout, TokenHit, autocomplete, card_faces, download, mpcfill_download,
+    mpcfill_search, parse_deck_lines, printings, printings_by_oracle, resolve_batch, token_search,
 };
 use serde_json::Value;
 
@@ -96,6 +96,7 @@ pub struct Selected {
 #[derive(Clone, PartialEq, Eq)]
 pub enum HoverTarget {
     Printing(String), // collector number
+    Mpc(String),      // MPC Fill identifier
     Sheet(String),    // slot cache key
 }
 
@@ -106,6 +107,8 @@ pub type Pending = Vec<(String, u32, Option<String>, Option<String>)>;
 pub struct LooseArt {
     pub name: String,
     pub bytes: Vec<u8>,
+    /// How many copies print on the sheet.
+    pub qty: u32,
 }
 
 /// What fills one slot on the sheet, in placement order.
@@ -120,9 +123,26 @@ pub enum Job {
         query: String,
         result: Result<Vec<String>, String>,
     },
+    MpcPreview {
+        identifier: String,
+        result: Result<Vec<u8>, String>,
+    },
     TokenHits {
         query: String,
         result: Result<Vec<TokenHit>, String>,
+    },
+    MpcHits {
+        query: String,
+        result: Result<Vec<MpcHit>, String>,
+    },
+    MpcThumb {
+        identifier: String,
+        result: Result<Vec<u8>, String>,
+    },
+    MpcArt {
+        identifier: String,
+        name: String,
+        result: Result<Vec<u8>, String>,
     },
     Printings {
         name: String,
@@ -167,6 +187,24 @@ pub struct App {
     last_search: Option<Instant>,
     pub card_hits: Vec<String>,
     pub token_hits: Vec<TokenHit>,
+    // MPC Fill art search
+    pub mpc_query: String,
+    mpc_fired: String,
+    pub mpc_searching: bool,
+    pub mpc_hits: Vec<MpcHit>,
+    /// Card whose artwork strip is open, as a `searchq` group key.
+    pub mpc_group: Option<String>,
+    last_mpc_search: Option<Instant>,
+    /// Result thumbnails keyed by identifier.
+    pub mpc_thumbs: HashMap<String, TextureHandle>,
+    mpc_thumb_bytes: HashMap<String, Vec<u8>>,
+    mpc_thumb_inflight: HashSet<String>,
+    /// Larger CDN previews for the hover card, keyed by identifier.
+    pub mpc_previews: HashMap<String, TextureHandle>,
+    mpc_preview_bytes: HashMap<String, Vec<u8>>,
+    mpc_preview_inflight: HashSet<String>,
+    /// Full artworks currently downloading into the deck.
+    mpc_art_inflight: HashSet<String>,
     pub selected: Option<Selected>,
     pub pending: Pending,
     /// (done, total) cards processed by the running import, for the progress bar.
@@ -212,6 +250,19 @@ impl Default for App {
             last_search: None,
             card_hits: Vec::new(),
             token_hits: Vec::new(),
+            mpc_query: String::new(),
+            mpc_fired: String::new(),
+            mpc_searching: false,
+            mpc_hits: Vec::new(),
+            mpc_group: None,
+            last_mpc_search: None,
+            mpc_thumbs: HashMap::new(),
+            mpc_thumb_bytes: HashMap::new(),
+            mpc_thumb_inflight: HashSet::new(),
+            mpc_previews: HashMap::new(),
+            mpc_preview_bytes: HashMap::new(),
+            mpc_preview_inflight: HashSet::new(),
+            mpc_art_inflight: HashSet::new(),
             selected: None,
             pending: Vec::new(),
             import_progress: None,
@@ -506,6 +557,125 @@ impl App {
         });
     }
 
+    /// Fire the debounced MPC Fill art search, mirroring the Scryfall box's
+    /// guards; the two searches are alternatives, so firing clears the other.
+    pub fn fire_mpc_search(&mut self) {
+        let mpc_q = self.mpc_query.trim().to_string();
+        if mpc_q.len() < 2 || mpc_q == self.mpc_fired || self.mpc_searching {
+            return;
+        }
+        if !self
+            .last_mpc_search
+            .map_or(true, |t| t.elapsed() >= Duration::from_millis(150))
+        {
+            return;
+        }
+        self.mpc_fired = mpc_q.clone();
+        self.last_mpc_search = Some(Instant::now());
+        self.mpc_searching = true;
+        self.mpc_group = None;
+        self.query.clear();
+        self.fired.clear();
+        self.card_hits.clear();
+        self.token_hits.clear();
+        self.searching_cards = false;
+        self.searching_tokens = false;
+        self.searching = false;
+        let tx = self.worker_tx();
+        thread::spawn(move || {
+            let result = mpcfill_search(&mpc_q);
+            let _ = tx.send(Job::MpcHits { query: mpc_q, result });
+        });
+    }
+
+    /// Add an MPC Fill artwork to the deck as loose art, downloading its
+    /// original file in the background.
+    pub fn pick_mpc_art(&mut self, hit: &MpcHit) {
+        if self.mpc_art_inflight.contains(&hit.identifier) {
+            return;
+        }
+        self.mpc_art_inflight.insert(hit.identifier.clone());
+        let hit = hit.clone();
+        let tx = self.worker_tx();
+        thread::spawn(move || {
+            let result = mpcfill_download(&hit);
+            let _ = tx.send(Job::MpcArt {
+                identifier: hit.identifier.clone(),
+                name: hit.name.clone(),
+                result,
+            });
+        });
+    }
+
+    /// Kick off thumbnail downloads for MPC Fill results whose art isn't
+    /// cached yet, work-stealing across workers like the printing thumbs.
+    pub fn fetch_mpc_thumbs(&mut self) {
+        let todo: VecDeque<(String, String)> = self
+            .mpc_hits
+            .iter()
+            .filter(|h| {
+                !self.mpc_thumbs.contains_key(&h.identifier)
+                    && !self.mpc_thumb_bytes.contains_key(&h.identifier)
+                    && !self.mpc_thumb_inflight.contains(&h.identifier)
+            })
+            .map(|h| (h.identifier.clone(), h.thumb.clone()))
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        let workers = todo.len().min(12);
+        let queue = Arc::new(Mutex::new(todo));
+        let tx = self.worker_tx();
+        for _ in 0..workers {
+            let queue = Arc::clone(&queue);
+            let tx = tx.clone();
+            thread::spawn(move || {
+                loop {
+                    let next = queue.lock().unwrap().pop_front();
+                    let Some((identifier, url)) = next else {
+                        break;
+                    };
+                    let id = format!("mpc-thumb-{identifier}");
+                    let r = download(&id, &url).map(|(b, _)| b);
+                    if tx
+                        .send(Job::MpcThumb {
+                            identifier: identifier.clone(),
+                            result: r,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Download the large CDN preview for a hovered MPC Fill result on demand.
+    pub fn fetch_mpc_preview(&mut self, identifier: &str) {
+        if self.mpc_previews.contains_key(identifier)
+            || self.mpc_preview_bytes.contains_key(identifier)
+            || self.mpc_preview_inflight.contains(identifier)
+        {
+            return;
+        }
+        let Some(hit) = self.mpc_hits.iter().find(|h| h.identifier == identifier) else {
+            return;
+        };
+        if hit.large.is_empty() {
+            return;
+        }
+        self.mpc_preview_inflight.insert(identifier.to_string());
+        let identifier = identifier.to_string();
+        let url = hit.large.clone();
+        let tx = self.worker_tx();
+        thread::spawn(move || {
+            let id = format!("mpc-large-{identifier}");
+            let r = download(&id, &url).map(|(b, _)| b);
+            let _ = tx.send(Job::MpcPreview { identifier, result: r });
+        });
+    }
+
     /// Remove every copy of the cards shown on the given page from the deck.
     pub fn discard_page(&mut self, page: usize) {
         let first = page * SLOTS;
@@ -564,8 +734,8 @@ impl App {
         }
     }
 
-    /// Remove the card or loose file at `src`. `all` removes every copy of the
-    /// card (a loose file is a single slot, so there is only ever one).
+    /// Remove the card or loose art at `src`. `all` removes every copy;
+    /// otherwise one copy goes and the entry survives while it keeps one.
     pub fn remove_slot(&mut self, src: SlotSrc, all: bool) {
         match src {
             SlotSrc::Card(idx, face, copy) => {
@@ -604,8 +774,11 @@ impl App {
                 self.apply_removals(&del_cards, &[]);
             }
             SlotSrc::Loose(i) => {
-                if i < self.loose.len() {
-                    self.apply_removals(&HashMap::new(), &[i]);
+                if let Some(a) = self.loose.get_mut(i) {
+                    a.qty = if all { 0 } else { a.qty.saturating_sub(1) };
+                    if a.qty == 0 {
+                        self.apply_removals(&HashMap::new(), &[i]);
+                    }
                 }
             }
         }
@@ -730,6 +903,49 @@ impl App {
                             self.token_hits = result.unwrap_or_default();
                         }
                     }
+                    Job::MpcHits { query, result } => {
+                        self.mpc_searching = false;
+                        // a newer search (or a switch to the Scryfall box)
+                        // supersedes this result
+                        if query == self.mpc_query.trim() {
+                            match result {
+                                Ok(hits) => {
+                                    self.mpc_hits = hits;
+                                    self.fetch_mpc_thumbs();
+                                }
+                                Err(e) => {
+                                    self.mpc_hits.clear();
+                                    self.log.push((false, format!("MPC Fill search failed: {e}")));
+                                }
+                            }
+                        }
+                    }
+                    Job::MpcThumb { identifier, result } => {
+                        self.mpc_thumb_inflight.remove(&identifier);
+                        if let Ok(bytes) = result {
+                            self.mpc_thumb_bytes.insert(identifier, bytes);
+                        }
+                    }
+                    Job::MpcPreview { identifier, result } => {
+                        self.mpc_preview_inflight.remove(&identifier);
+                        if let Ok(bytes) = result {
+                            self.mpc_preview_bytes.insert(identifier, bytes);
+                        }
+                    }
+                    Job::MpcArt {
+                        identifier,
+                        name,
+                        result,
+                    } => {
+                        self.mpc_art_inflight.remove(&identifier);
+                        match result {
+                            Ok(bytes) => {
+                                self.log.push((true, format!("✓ {name} (MPC Fill)")));
+                                self.loose.push(LooseArt { name, bytes, qty: 1 });
+                            }
+                            Err(e) => self.log.push((false, format!("✗ {name}: {e}"))),
+                        }
+                    }
                     Job::Printings { name, result } => {
                         let Some(sel) = self.selected.as_mut().filter(|s| s.name == name) else {
                             continue;
@@ -825,6 +1041,43 @@ impl App {
 
     /// Decode downloaded thumbnail and hover-preview bytes into egui textures.
     pub fn load_thumbs(&mut self, ctx: &egui::Context) {
+        // MPC Fill result thumbs decode regardless of any open selection
+        let done_mpc: Vec<(String, Vec<u8>)> =
+            std::mem::take(&mut self.mpc_thumb_bytes).into_iter().collect();
+        for (identifier, bytes) in done_mpc {
+            if let Ok(img) = image::load_from_memory(&bytes) {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    rgba.as_raw(),
+                );
+                let tex = ctx.load_texture(
+                    format!("mpc|{identifier}"),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.mpc_thumbs.insert(identifier, tex);
+            }
+        }
+        let done_mpc_previews: Vec<(String, Vec<u8>)> =
+            std::mem::take(&mut self.mpc_preview_bytes).into_iter().collect();
+        for (identifier, bytes) in done_mpc_previews {
+            if let Ok(img) = image::load_from_memory(&bytes) {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    rgba.as_raw(),
+                );
+                let tex = ctx.load_texture(
+                    format!("mpc-preview|{identifier}"),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.mpc_previews.insert(identifier, tex);
+            }
+        }
         let Some(sel) = self.selected.as_mut() else {
             return;
         };
@@ -887,7 +1140,8 @@ impl eframe::App for App {
             views::add_dropped(self, dropped);
         }
 
-        // fire a debounced parallel unified search while typing
+        // fire a debounced parallel unified search while typing; the two boxes
+        // are alternatives, so firing one clears the other's results
         if self.query.len() >= 2 && self.query != self.fired && !self.searching {
             if self
                 .last_search
@@ -898,6 +1152,10 @@ impl eframe::App for App {
                 self.searching_cards = true;
                 self.searching_tokens = true;
                 self.searching = true;
+                self.mpc_query.clear();
+                self.mpc_fired.clear();
+                self.mpc_hits.clear();
+                self.mpc_searching = false;
                 let q1 = self.query.clone();
                 let tx1 = self.worker_tx();
                 thread::spawn(move || {
@@ -912,6 +1170,9 @@ impl eframe::App for App {
                 });
             }
         }
+
+        // fire the MPC Fill art search while typing in its box
+        self.fire_mpc_search();
 
         // decode finished thumbnails into textures
         self.load_thumbs(ui.ctx());
@@ -933,6 +1194,7 @@ impl eframe::App for App {
 
         if self.busy
             || self.searching
+            || self.mpc_searching
             || self.discard_armed.is_some()
             || self.selected.as_ref().map_or(false, |s| s.loading)
         {
@@ -941,6 +1203,13 @@ impl eframe::App for App {
             .selected
             .as_ref()
             .is_some_and(|s| s.thumbs.len() < s.printings.len() || !s.preview_inflight.is_empty())
+            || self
+                .mpc_hits
+                .iter()
+                .any(|h| !self.mpc_thumbs.contains_key(&h.identifier))
+            || !self.mpc_preview_inflight.is_empty()
+            || !self.mpc_preview_bytes.is_empty()
+            || !self.mpc_art_inflight.is_empty()
         {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
@@ -964,7 +1233,7 @@ fn tiny_png() -> Vec<u8> {
 /// layout panics (negative sizes etc.) show up without clicking around.
 fn selftest() -> eframe::Result {
     use eframe::egui;
-    for width in [400.0_f32, 700.0, 1100.0] {
+    for (idx, width) in [400.0_f32, 700.0, 1100.0].into_iter().enumerate() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut app = App::default();
@@ -1015,6 +1284,26 @@ fn selftest() -> eframe::Result {
             .unwrap()
             .thumbs
             .insert("3".into(), tex);
+        // fake MPC Fill results: one with a loaded thumb, one downloading,
+        // one still placeholder, so every row state renders. Even widths show
+        // the vertical name list, odd widths the open artwork strip.
+        app.mpc_query = "island".into();
+        app.mpc_hits = (0..3)
+            .map(|i| MpcHit {
+                name: format!("Island {i}"),
+                source: "Test Source".into(),
+                dpi: 800,
+                identifier: format!("mpc-id-{i}"),
+                searchq: "island".into(),
+                thumb: String::new(),
+                large: String::new(),
+                full: String::new(),
+            })
+            .collect();
+        app.mpc_art_inflight.insert("mpc-id-1".into());
+        app.mpc_thumb_bytes.insert("mpc-id-0".into(), tiny_png());
+        app.mpc_group = (idx % 2 == 1).then(|| "island".to_string());
+        app.load_thumbs(&ctx);
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1045,9 +1334,8 @@ pub(crate) fn open_file(path: &std::path::Path) {
     let _ = std::process::Command::new(prog).args(&args).spawn();
 }
 
-/// App icon v2: three cards fanned over a deep-blue gradient squircle —
-/// two ghost cards behind a system-blue face card with a glowing 3×3 proxy
-/// grid, plus a diagonal gloss sweep.
+/// Dark gradient back — superellipse on macOS, plain circle elsewhere —
+/// with the white leyline star from the reference symbol.
 fn app_icon() -> eframe::egui::IconData {
     const N: f32 = 256.0;
     let mut rgba = vec![0u8; N as usize * N as usize * 4];
@@ -1057,9 +1345,12 @@ fn app_icon() -> eframe::egui::IconData {
             rgba[i..i + 4].copy_from_slice(&c);
         }
     }
-    // superellipse mask test (the modern app-icon curve)
+    // superellipse mask on macOS; Windows gets a plain circle back
     fn inside(x: f32, y: f32) -> bool {
         let c = N / 2.0;
+        if !cfg!(target_os = "macos") {
+            return (x - c).hypot(y - c) <= c - 4.0;
+        }
         let a = (x - c).abs() / (c - 18.0);
         let b = (y - c).abs() / (c - 18.0);
         a.powi(5) + b.powi(5) <= 1.0
@@ -1072,16 +1363,17 @@ fn app_icon() -> eframe::egui::IconData {
                 continue;
             }
             let t = (fy / N).clamp(0.0, 1.0);
+            // black gradient like the app chrome, lit from the top
             let mut c = [
-                (24.0 - 17.0 * t) as u8,
-                (72.0 - 56.0 * t) as u8,
-                (158.0 - 116.0 * t) as u8,
+                (34.0 - 11.0 * t) as u8,
+                (34.0 - 11.0 * t) as u8,
+                (38.0 - 12.0 * t) as u8,
             ];
             let h = (1.0 - fy / (N * 0.45)).max(0.0);
             if h > 0.0 {
-                c[0] = (c[0] as f32 + 22.0 * h).min(255.0) as u8;
-                c[1] = (c[1] as f32 + 22.0 * h).min(255.0) as u8;
-                c[2] = (c[2] as f32 + 22.0 * h).min(255.0) as u8;
+                c[0] = (c[0] as f32 + 10.0 * h).min(255.0) as u8;
+                c[1] = (c[1] as f32 + 10.0 * h).min(255.0) as u8;
+                c[2] = (c[2] as f32 + 10.0 * h).min(255.0) as u8;
             }
             set(&mut rgba, fx, fy, [c[0], c[1], c[2], 255]);
         }
@@ -1097,107 +1389,32 @@ fn app_icon() -> eframe::egui::IconData {
             rgba[i + ch] = (c[ch] as f32 * a + rgba[i + ch] as f32 * (1.0 - a)).round() as u8;
         }
     }
-    /// Paint one rounded card centred at (cx, cy), rotated by `angle` radians;
-    /// `fill` receives card-local coords with the origin at the top-left.
-    fn card(
-        rgba: &mut [u8],
-        cx: f32,
-        cy: f32,
-        w: f32,
-        h: f32,
-        angle: f32,
-        fill: impl Fn(f32, f32) -> [u8; 4],
-        edge: Option<[u8; 4]>,
-    ) {
-        let (sin, cos) = angle.sin_cos();
-        let r = 14.0;
-        for y in 0..N as u32 {
-            for x in 0..N as u32 {
-                let dx = x as f32 - cx;
-                let dy = y as f32 - cy;
-                let lx = dx * cos + dy * sin;
-                let ly = -dx * sin + dy * cos;
-                if lx.abs() > w / 2.0 || ly.abs() > h / 2.0 {
-                    continue;
-                }
-                let qx = lx.abs() - (w / 2.0 - r);
-                let qy = ly.abs() - (h / 2.0 - r);
-                if qx.max(0.0).hypot(qy.max(0.0)) > r {
-                    continue;
-                }
-                let edge_px = w / 2.0 - lx.abs() < 3.0 || h / 2.0 - ly.abs() < 3.0;
-                let local = fill(lx + w / 2.0, ly + h / 2.0);
-                let c = if edge_px {
-                    edge.unwrap_or(local)
-                } else {
-                    local
-                };
-                blend(rgba, x as f32, y as f32, c);
-            }
-        }
-    }
-    let (cx, cy) = (128.0, 124.0);
-    // two ghost cards fanned left and right
-    card(
-        &mut rgba,
-        cx - 33.0,
-        cy + 8.0,
-        104.0,
-        148.0,
-        -0.30,
-        |_, _| [255, 255, 255, 36],
-        Some([255, 255, 255, 90]),
-    );
-    card(
-        &mut rgba,
-        cx + 33.0,
-        cy + 8.0,
-        104.0,
-        148.0,
-        0.30,
-        |_, _| [255, 255, 255, 64],
-        Some([255, 255, 255, 140]),
-    );
-    // front card: blue gradient, glowing 3×3 grid, bright rim
-    card(
-        &mut rgba,
-        cx,
-        cy - 6.0,
-        108.0,
-        152.0,
-        0.0,
-        |lx, ly| {
-            let g = (ly / 152.0).clamp(0.0, 1.0);
-            let mut c = [
-                (56.0 - 40.0 * g) as u8,
-                (150.0 - 60.0 * g) as u8,
-                (255.0 - 40.0 * g) as u8,
-                255,
-            ];
-            for i in 1..3 {
-                let i = i as f32;
-                if (lx - i * 108.0 / 3.0).abs() < 1.2 || (ly - i * 152.0 / 3.0).abs() < 1.2 {
-                    c = [255, 255, 255, 190];
-                }
-            }
-            c
-        },
-        Some([255, 255, 255, 120]),
-    );
-    // diagonal gloss sweep across the whole squircle
+    // the symbol as a white outline of the astroid star: black inside,
+    // black behind; 3×3 supersampled so the concave edges stay clean
+    const R_OUT: f32 = 100.0;
+    const R_IN: f32 = 88.0;
+    let (cx, cy) = (N / 2.0, N / 2.0);
     for y in 0..N as u32 {
         for x in 0..N as u32 {
-            let (fx, fy) = (x as f32, y as f32);
-            if !inside(fx, fy) {
-                continue;
-            }
-            let d = (fx + fy) / (2.0 * N);
-            let w = (1.0 - (d - 0.30).abs() / 0.12).max(0.0);
-            if w > 0.0 {
-                let i = ((y as usize) * N as usize + x as usize) * 4;
-                for ch in 0..3 {
-                    rgba[i + ch] = (rgba[i + ch] as f32 + 34.0 * w).min(255.0) as u8;
+            let mut hits = 0.0;
+            for oy in [0.2_f32, 0.5, 0.8] {
+                for ox in [0.2_f32, 0.5, 0.8] {
+                    let dx = ((x as f32 + ox) - cx).abs();
+                    let dy = ((y as f32 + oy) - cy).abs();
+                    let d_out = (dx / R_OUT).powf(2.0 / 3.0) + (dy / R_OUT).powf(2.0 / 3.0);
+                    let d_in = (dx / R_IN).powf(2.0 / 3.0) + (dy / R_IN).powf(2.0 / 3.0);
+                    if d_out <= 1.0 && d_in > 1.0 {
+                        hits += 1.0;
+                    }
                 }
+            }
+            if hits > 0.0 {
+                blend(
+                    &mut rgba,
+                    x as f32,
+                    y as f32,
+                    [245, 245, 247, (hits / 9.0 * 255.0) as u8],
+                );
             }
         }
     }
@@ -1284,9 +1501,97 @@ fn pipe_test() -> eframe::Result {
     Ok(())
 }
 
+/// Headless end-to-end check of the MPC Fill pipeline: fire a search, drain
+/// hits and thumbnails, pick one artwork into the deck, then exercise the
+/// delayed hover preview of the first result.
+fn mpc_pipe_test() -> eframe::Result {
+    let ctx = egui::Context::default();
+    theme::apply(&ctx);
+    let mut app = App::default();
+    app.mpc_query = "counterspell".into();
+    app.fire_mpc_search();
+    let mut picked = false;
+    let mut hovering = false;
+    for frame in 0..900 {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                app.drain();
+                app.load_thumbs(ui.ctx());
+                views::sidebar_area(&mut app, ui.ctx());
+                views::hover_preview(&mut app, ui.ctx());
+            },
+        );
+        out.textures_delta.clear();
+        if !picked && !app.mpc_searching && !app.mpc_hits.is_empty() {
+            println!(
+                "frame {frame}: {} hits, {} thumbs loaded",
+                app.mpc_hits.len(),
+                app.mpc_thumbs.len()
+            );
+            let hit = app.mpc_hits[0].clone();
+            app.pick_mpc_art(&hit);
+            picked = true;
+        }
+        if picked && !app.loose.is_empty() && !hovering {
+            println!(
+                "OK: artwork in deck ({} loose, {} thumbs, log: {:?})",
+                app.loose.len(),
+                app.mpc_thumbs.len(),
+                app.log
+            );
+            if let Some(hit) = app.mpc_hits.first() {
+                app.hover_frame_target = Some(HoverTarget::Mpc(hit.identifier.clone()));
+                app.hover_frame_meta = Some((hit.name.clone(), format!("{} DPI", hit.dpi)));
+            }
+            hovering = true;
+        }
+        if hovering
+            && app
+                .mpc_hits
+                .first()
+                .is_some_and(|h| app.mpc_previews.contains_key(&h.identifier))
+        {
+            println!(
+                "OK: hover preview loaded ({} previews cached)",
+                app.mpc_previews.len()
+            );
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    println!(
+        "FAIL: pipeline incomplete (picked={picked}, hovering={hovering}, hits={}, loose={}, previews={})",
+        app.mpc_hits.len(),
+        app.loose.len(),
+        app.mpc_previews.len()
+    );
+    std::process::exit(1);
+}
+
 fn main() -> eframe::Result {
     if std::env::args().any(|a| a == "--pipe-test") {
         return pipe_test();
+    }
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--dump-icon") {
+        let icon = app_icon();
+        let img = image::RgbaImage::from_raw(icon.width, icon.height, icon.rgba)
+            .expect("icon buffer");
+        if let Some(path) = argv.get(2) {
+            img.save(path).expect("write icon");
+            println!("icon written to {path}");
+        }
+        return Ok(());
+    }
+    if std::env::args().any(|a| a == "--mpc-pipe-test") {
+        return mpc_pipe_test();
     }
     if std::env::args().any(|a| a == "--selftest") {
         return selftest();
@@ -1319,7 +1624,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "LeylinePrint",
+        "Leyline Print",
         options,
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);

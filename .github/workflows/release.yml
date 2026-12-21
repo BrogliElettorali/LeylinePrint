@@ -1,0 +1,29 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --bin leylineprint
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          Compress-Archive -Path target/release/leylineprint.exe `
+            -DestinationPath "LeylinePrint-$v-windows-x86_64.zip"
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            LeylinePrint-*-windows-x86_64.zip
+            LeylinePrint-*-macos.dmg
