@@ -455,6 +455,13 @@ pub fn resolve_batch(
         sleep(Duration::from_millis(550));
     }
 
+    // pass 3: adventure/DFC names ("Sagu Wildling // Roost Seek") never match a
+    // collection name lookup; the named endpoint resolves the short form
+    let misses: Vec<usize> = (0..out.len()).filter(|&i| out[i].is_err()).collect();
+    for i in misses {
+        out[i] = resolve(&items[i].0, None, None);
+    }
+
     Ok(out)
 }
 
@@ -1231,6 +1238,7 @@ pub fn fetch_deck_list_text(url: &str) -> Result<String, String> {
     match site.as_str() {
         "moxfield" => moxfield_deck_text(&id),
         "archidekt" => archidekt_deck_text(&id),
+        "mtggoldfish" => mtggoldfish_deck_text(&id),
         _ => Err(format!("unsupported site: {site}")),
     }
 }
@@ -1238,6 +1246,9 @@ pub fn fetch_deck_list_text(url: &str) -> Result<String, String> {
 fn deck_url_parts(url: &str) -> Result<(String, String), String> {
     let rest = url
         .trim()
+        .split('#')
+        .next()
+        .unwrap_or_default()
         .trim_start_matches("https://")
         .trim_start_matches("http://")
         .trim_end_matches('/');
@@ -1245,6 +1256,7 @@ fn deck_url_parts(url: &str) -> Result<(String, String), String> {
     let host = host.trim_start_matches("www.");
     let id = path
         .strip_prefix("decks/")
+        .or_else(|| path.strip_prefix("archetype/"))
         .and_then(|p| p.split('/').next())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("no deck id in link: {url}"))?;
@@ -1252,6 +1264,7 @@ fn deck_url_parts(url: &str) -> Result<(String, String), String> {
         "moxfield.com" => "moxfield",
         // archideck.com is a common misspelling of the real host
         "archidekt.com" | "archideck.com" => "archidekt",
+        "mtggoldfish.com" => "mtggoldfish",
         _ => return Err(format!("unsupported site: {host}")),
     };
     Ok((site.into(), id.into()))
@@ -1299,9 +1312,68 @@ fn moxfield_deck_text(id: &str) -> Result<String, String> {
     Ok(out.join("\n"))
 }
 
+/// MTGGoldfish archetype pages embed the whole list in a hidden
+/// `deck_input[deck]` value: "3 Forest 4 Balustrade Spy … sideboard …".
+fn mtggoldfish_deck_text(slug: &str) -> Result<String, String> {
+    let body = DECK_HTTP
+        .get(&format!("https://www.mtggoldfish.com/archetype/{slug}"))
+        .header("User-Agent", DECK_UA)
+        .call()
+        .map_err(map_err)?
+        .into_body()
+        .read_to_string()
+        .map_err(map_err)?;
+
+    let marker = "name=\"deck_input[deck]\" id=\"deck_input_deck\" value=\"";
+    let Some(start) = body.find(marker) else {
+        return Err("no deck list found on the MTGGoldfish page".into());
+    };
+    let start = start + marker.len();
+    let Some(end) = body[start..].find('"') else {
+        return Err("no deck list found on the MTGGoldfish page".into());
+    };
+    let raw = body[start..start + end]
+        .replace("&quot;", "\"")
+        .replace("&#039;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+
+    // tokens alternate "N Name Name …"; board keywords split sections
+    let mut out = Vec::new();
+    let mut cur: Option<(u32, String)> = None;
+    for word in raw.split_whitespace() {
+        if word == "sideboard" || word == "maybeboard" {
+            continue;
+        }
+        if let Ok(qty) = word.parse::<u32>() {
+            if let Some((q, name)) = cur.take() {
+                out.push(format!("{q} {name}"));
+            }
+            cur = Some((qty, String::new()));
+            continue;
+        }
+        if let Some((_, name)) = cur.as_mut() {
+            if !name.is_empty() {
+                name.push(' ');
+            }
+            name.push_str(word);
+        }
+    }
+    if let Some((q, name)) = cur {
+        out.push(format!("{q} {name}"));
+    }
+    if out.is_empty() {
+        return Err("no cards found on the MTGGoldfish page".into());
+    }
+    Ok(out.join("\n"))
+}
+
+/// The deck JSON's `cards` omits the sideboard; `/cards/` carries every card
+/// with its board name in `categories`, so maybeboard stays out of the list.
 fn archidekt_deck_text(id: &str) -> Result<String, String> {
     let body = DECK_HTTP
-        .get(&format!("https://archidekt.com/api/decks/{id}/"))
+        .get(&format!("https://archidekt.com/api/decks/{id}/cards/"))
         .header("User-Agent", DECK_UA)
         .call()
         .map_err(map_err)?
@@ -1310,14 +1382,19 @@ fn archidekt_deck_text(id: &str) -> Result<String, String> {
         .map_err(map_err)?;
     let value: serde_json::Value =
         serde_json::from_str(&body).map_err(|_| "Archidekt returned no JSON".to_string())?;
-    let cards = value
-        .get("cards")
-        .and_then(|c| c.as_array())
-        .ok_or("Archidekt deck has no cards")?;
+    let cards = value.as_array().ok_or("Archidekt deck has no cards")?;
     let mut out = Vec::new();
     for card in cards {
         // removed rows keep an entry with a deletion stamp
         if card.get("deletedAt").map(|v| !v.is_null()).unwrap_or(false) {
+            continue;
+        }
+        let maybe = card
+            .get("categories")
+            .and_then(|c| c.as_array())
+            .map(|a| a.iter().any(|v| v.as_str() == Some("Maybeboard")))
+            .unwrap_or(false);
+        if maybe {
             continue;
         }
         let qty = card.get("quantity").and_then(|q| q.as_u64()).unwrap_or(1);

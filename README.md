@@ -19,8 +19,8 @@ Download from the [releases page](https://github.com/BrogliElettorali/LeylinePri
 
 | Platform | File | How to run |
 |----------|------|------------|
-| macOS (Apple Silicon) | `LeylinePrint-1.1.1-macos.dmg` | Open the DMG, drag the app to Applications. The app is not notarized, so on first launch right-click → **Open** to bypass Gatekeeper. |
-| Windows x64 | `LeylinePrint-1.1.1-windows-x86_64.zip` | Extract and run `leylineprint.exe`. No installer needed. |
+| macOS (Apple Silicon) | `LeylinePrint-1.1.2-macos.dmg` | Open the DMG, drag the app to Applications. The app is not notarized, so on first launch right-click → **Open** to bypass Gatekeeper. |
+| Windows x64 | `LeylinePrint-1.1.2-windows-x86_64.zip` | Extract and run `leylineprint.exe`. No installer needed. |
 
 An internet connection is required — card data and images are fetched from Scryfall and MPC Fill at runtime.
 

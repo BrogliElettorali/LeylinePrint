@@ -952,8 +952,15 @@ fn deck_row(ui: &mut egui::Ui, entry: &CardEntry, idx: usize, actions: &mut Deck
                         )
                         .truncate(),
                     );
+                    // link imports carry no requested set; show the resolved one
+                    let set = entry.set.clone().or_else(|| {
+                        entry
+                            .card
+                            .as_ref()
+                            .and_then(|c| c["set"].as_str().map(str::to_string))
+                    });
                     let mut meta = String::new();
-                    if let Some(set) = &entry.set {
+                    if let Some(set) = &set {
                         meta.push_str(set);
                     }
                     if let Some(coll) = &entry.coll {
@@ -989,7 +996,9 @@ fn deck_row(ui: &mut egui::Ui, entry: &CardEntry, idx: usize, actions: &mut Deck
                     egui::pos2(inner.right() - 12.0, rect.center().y),
                     egui::vec2(20.0, 20.0),
                 ),
-                |ui: &mut egui::Ui| theme::glyph_button(ui, theme::Glyph::Close, "Remove all copies"),
+                |ui: &mut egui::Ui| {
+                    theme::glyph_button(ui, theme::Glyph::Close, "Remove all copies")
+                },
             );
             if close.clicked() {
                 actions.remove = Some((idx, true));
@@ -1884,7 +1893,10 @@ pub fn import_window(app: &mut App, ctx: &egui::Context) {
             });
             ui.add_space(2.0);
             ui.label(
-                egui::RichText::new("Paste a Moxfield export or a plain list — one card per line.")
+                egui::RichText::new(
+                    "Paste a Moxfield export or a plain list — one card per line. \
+                     mtgdecks.net blocks link import: paste its list (sideboard included)."
+                )
                     .font(theme::beleren(12.0))
                     .color(p.weak),
             );

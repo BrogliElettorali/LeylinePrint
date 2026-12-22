@@ -296,20 +296,38 @@ impl App {
         self.tx.clone().unwrap()
     }
 
-    /// Queue newly added deck lines and resolve them in one batch.
-    pub fn queue_lines(&mut self, lines: Vec<(String, u32, Option<String>, Option<String>)>) {
+    /// Queue deck-list lines for resolution. The same card listed twice in one
+    /// import (mainboard + sideboard, two lists pasted together) adds up.
+    /// Returns how many cards were queued.
+    pub fn queue_lines(
+        &mut self,
+        lines: Vec<(String, u32, Option<String>, Option<String>)>,
+    ) -> u32 {
         let existing: Vec<String> = self.cards.iter().map(|c| c.key()).collect();
-        let mut seen = std::collections::HashSet::new();
-        let jobs: Pending = lines
+        let mut order: Vec<String> = Vec::new();
+        let mut qtys: HashMap<String, u32> = HashMap::new();
+        let mut names: HashMap<String, (String, Option<String>, Option<String>)> = HashMap::new();
+        for (name, qty, set, coll) in lines {
+            let key = deck_key(&name, &set, &coll);
+            if existing.contains(&key) {
+                continue;
+            }
+            if !qtys.contains_key(&key) {
+                order.push(key.clone());
+                names.insert(key.clone(), (name, set, coll));
+            }
+            *qtys.entry(key).or_insert(0) += qty.max(1);
+        }
+        let jobs: Pending = order
             .into_iter()
-            .filter(|(name, _, set, coll)| {
-                let key = deck_key(name, set, coll);
-                !existing.contains(&key) && seen.insert(key)
+            .filter_map(|key| {
+                let (name, set, coll) = names.remove(&key)?;
+                Some((name, *qtys.get(&key)?, set, coll))
             })
-            .map(|(name, qty, set, coll)| (name, qty.max(1), set, coll))
             .collect();
+        let total: u32 = jobs.iter().map(|(_, qty, _, _)| *qty).sum();
         if jobs.is_empty() {
-            return;
+            return 0;
         }
         self.pending = jobs;
         self.import_progress = Some((0, self.pending.len()));
@@ -387,6 +405,7 @@ impl App {
             }
             let _ = tx.send(Job::SyncDone);
         });
+        total
     }
 
     pub fn pick_card(&mut self, name: &str) {
@@ -823,8 +842,7 @@ impl App {
                 )
             })
             .collect();
-        let n = jobs.len();
-        self.queue_lines(jobs);
+        let n = self.queue_lines(jobs);
         self.log.push((true, format!("imported {n} cards")));
     }
 
