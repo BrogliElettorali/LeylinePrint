@@ -3,12 +3,18 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to attach artifacts to (e.g. v1.1.2)"
+        required: true
 
 permissions:
   contents: write
 
 jobs:
   windows:
+    if: github.event_name == 'push'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,14 +22,53 @@ jobs:
       - name: Build
         run: cargo build --release --bin leylineprint
       - name: Package
+        id: pkg
         shell: pwsh
         run: |
           $v = $env:GITHUB_REF_NAME.TrimStart('v')
           Compress-Archive -Path target/release/leylineprint.exe `
             -DestinationPath "LeylinePrint-$v-windows-x86_64.zip"
+          "v=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            LeylinePrint-*-windows-x86_64.zip
-            LeylinePrint-*-macos.dmg
+            LeylinePrint-${{ steps.pkg.outputs.v }}-windows-x86_64.zip
+            LeylinePrint-${{ steps.pkg.outputs.v }}-macos.dmg
+
+  linux:
+    runs-on: ubuntu-latest
+    env:
+      V: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --bin leylineprint
+      - name: Package AppImage
+        id: pkg
+        run: |
+          set -eu
+          ver="${V#v}"
+          mkdir -p AppDir/usr/bin AppDir/usr/share/icons/hicolor/256x256/apps
+          cp target/release/leylineprint AppDir/usr/bin/
+          cp assets/icon.png AppDir/usr/share/icons/hicolor/256x256/apps/leylineprint.png
+          cat > AppDir/leylineprint.desktop <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=Leyline Print
+          Comment=Printable MTG proxy sheet builder
+          Exec=leylineprint
+          Icon=leylineprint
+          Categories=Graphics;
+          EOF
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage
+          ./linuxdeploy-x86_64.AppImage --appimage-extract-and-run --appdir AppDir --output appimage
+          find . -maxdepth 1 -name '*.AppImage' ! -name 'linuxdeploy-*' -exec mv {} "LeylinePrint-$ver-x86_64.AppImage" \;
+          echo "name=LeylinePrint-$ver-x86_64.AppImage" >> "$GITHUB_OUTPUT"
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.V }}
+          files: ${{ steps.pkg.outputs.name }}
