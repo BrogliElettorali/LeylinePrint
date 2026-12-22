@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     App, CARD_H_MM, CARD_W_MM, CardEntry, HoverTarget, LooseArt, SlotSrc, open_file, theme,
+    updater,
 };
 use leylineprint::mpcfill_groups;
 
@@ -1274,6 +1275,42 @@ fn footer(app: &mut App, ui: &mut egui::Ui) {
                 .font(theme::beleren(11.0))
                 .color(p.tertiary),
         );
+    }
+
+    // auto-update row: offered once the first-frame check finds a newer release
+    match app.update.clone() {
+        updater::State::Available { found } => {
+            let label = format!("Update to {}", found.tag);
+            ui.add_space(6.0);
+            if ui
+                .add(theme::secondary_button(ui.ctx(), &label))
+                .clicked()
+            {
+                app.start_update();
+            }
+        }
+        updater::State::Downloading { percent, .. } => {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!("Downloading update… {percent:.0}%"))
+                    .font(theme::beleren(11.0))
+                    .color(p.weak),
+            );
+        }
+        updater::State::Failed(e) => {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(e)
+                        .font(theme::beleren(11.0))
+                        .color(p.weak),
+                );
+                if ui.add(theme::text_button(ui.ctx(), "Retry", p.accent)).clicked() {
+                    app.check_for_update();
+                }
+            });
+        }
+        _ => {}
     }
 
     ui.add_space(8.0);

@@ -1,6 +1,7 @@
 //! egui GUI for leylineprint: search Scryfall, pick set/version, build a printable PDF.
 
 mod theme;
+mod updater;
 #[cfg(target_os = "macos")]
 mod vibrancy;
 mod views;
@@ -169,6 +170,7 @@ pub enum Job {
         name: String,
     },
     Pdf(Result<PathBuf, String>),
+    Update(updater::Msg),
 }
 
 pub struct App {
@@ -232,6 +234,8 @@ pub struct App {
     pub hover_frame_meta: Option<(String, String)>,
     /// macOS vibrancy view installed on the first frame.
     vibrancy_done: bool,
+    /// Self-update state, driven by the GitHub Releases check on first frame.
+    pub update: updater::State,
 }
 
 impl Default for App {
@@ -282,6 +286,7 @@ impl Default for App {
             hover_frame_target: None,
             hover_frame_meta: None,
             vibrancy_done: false,
+            update: updater::State::Idle,
         }
     }
 }
@@ -294,6 +299,57 @@ impl App {
             self.rx = Some(rx);
         }
         self.tx.clone().unwrap()
+    }
+
+    /// Kick off a release check (no-op while one is running or an update is
+    /// being installed).
+    pub fn check_for_update(&mut self) {
+        if matches!(
+            self.update,
+            updater::State::Checking | updater::State::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update = updater::State::Checking;
+        let tx = self.worker_tx();
+        thread::spawn(move || {
+            let _ = tx.send(Job::Update(updater::Msg::Check(updater::check())));
+        });
+    }
+
+    /// Download and install the offered update; the app exits on success.
+    pub fn start_update(&mut self) {
+        let found = match &self.update {
+            updater::State::Available { found } => found.clone(),
+            _ => return,
+        };
+        self.update = updater::State::Downloading {
+            found: found.clone(),
+            percent: 0.0,
+        };
+        let tx = self.worker_tx();
+        thread::spawn(move || updater::download_install(found, tx));
+    }
+
+    fn handle_update(&mut self, msg: updater::Msg) {
+        match msg {
+            updater::Msg::Check(Ok(Some(found))) => {
+                self.update = updater::State::Available { found };
+            }
+            updater::Msg::Check(Ok(None)) => self.update = updater::State::UpToDate,
+            updater::Msg::Check(Err(e)) => self.update = updater::State::Failed(e),
+            updater::Msg::Progress(p) => {
+                if let updater::State::Available { found } = &self.update {
+                    self.update = updater::State::Downloading {
+                        found: found.clone(),
+                        percent: p,
+                    };
+                }
+            }
+            // the platform installer already relaunched the fresh app
+            updater::Msg::Done => std::process::exit(0),
+            updater::Msg::Fail(e) => self.update = updater::State::Failed(e),
+        }
     }
 
     /// Queue deck-list lines for resolution. The same card listed twice in one
@@ -1054,6 +1110,7 @@ impl App {
                         self.import_progress = None;
                     }
                     Job::CardOk { name } => self.log.push((true, format!("✓ {name}"))),
+                    Job::Update(msg) => self.handle_update(msg),
                     Job::Pdf(result) => {
                         self.busy = false;
                         match result {
@@ -1157,6 +1214,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain();
 
+        // kick off the update check once, on the first frame
+        if matches!(self.update, updater::State::Idle) {
+            self.check_for_update();
+        }
+
         // install the frosted-glass backdrop once, behind the transparent layer
         #[cfg(target_os = "macos")]
         if !self.vibrancy_done {
@@ -1229,6 +1291,7 @@ impl eframe::App for App {
             || self.searching
             || self.mpc_searching
             || self.discard_armed.is_some()
+            || matches!(self.update, updater::State::Downloading { .. })
             || self.selected.as_ref().map_or(false, |s| s.loading)
         {
             ui.ctx().request_repaint();

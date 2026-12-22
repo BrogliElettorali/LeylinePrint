@@ -20,6 +20,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
+        env:
+          # fine-grained PAT (Contents: read) baked into the binary so the
+          # app can check/download releases from this private repo
+          LEYLINEPRINT_GITHUB_TOKEN: ${{ secrets.GH_UPDATES_TOKEN }}
         run: cargo build --release --bin leylineprint
       - name: Package
         id: pkg
@@ -32,9 +36,34 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            LeylinePrint-${{ steps.pkg.outputs.v }}-windows-x86_64.zip
-            LeylinePrint-${{ steps.pkg.outputs.v }}-macos.dmg
+          files: LeylinePrint-${{ steps.pkg.outputs.v }}-windows-x86_64.zip
+
+  macos:
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-bundle
+        run: cargo install cargo-bundle --locked
+      # cargo bundle compiles the binary itself, so the token lands in it
+      - name: Bundle
+        env:
+          # fine-grained PAT (Contents: read) baked into the binary so the
+          # app can check/download releases from this private repo
+          LEYLINEPRINT_GITHUB_TOKEN: ${{ secrets.GH_UPDATES_TOKEN }}
+        run: cargo bundle --release --bin leylineprint
+      - name: Rename dmg
+        id: pkg
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          src=$(find target/release/bundle/dmg -name '*.dmg' | head -1)
+          cp "$src" "LeylinePrint-$v-macos.dmg"
+          echo "name=LeylinePrint-$v-macos.dmg" >> "$GITHUB_OUTPUT"
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.pkg.outputs.name }}
 
   linux:
     runs-on: ubuntu-latest
@@ -44,6 +73,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
+        env:
+          # fine-grained PAT (Contents: read) baked into the binary so the
+          # app can check/download releases from this private repo
+          LEYLINEPRINT_GITHUB_TOKEN: ${{ secrets.GH_UPDATES_TOKEN }}
         run: cargo build --release --bin leylineprint
       - name: Package AppImage
         id: pkg

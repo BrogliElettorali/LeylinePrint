@@ -22,6 +22,9 @@ raw-window-handle = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["std", "NSGraphics", "NSResponder", "NSView", "NSWindow", "NSVisualEffectView"] }
 
+[target."cfg(windows)".dependencies]
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+
 [package.metadata.bundle]
 name = "Leyline Print"
 identifier = "com.leylineprint.app"

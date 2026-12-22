@@ -15,7 +15,7 @@ Printable A4 proxy sheets for Magic: The Gathering cards, powered by [Scryfall](
 
 ## Install
 
-Download from the [releases page](https://github.com/BrogliElettorali/LeylinePrint/releases/latest):
+The repo is private, so the [releases page](https://github.com/BrogliElettorali/LeylinePrint/releases/latest) needs GitHub access — sign in with an account that can see the repo, or get the file from the maintainer. Existing installs update themselves; see [Auto-update](#auto-update).
 
 | Platform | File | How to run |
 |----------|------|------------|
@@ -23,6 +23,12 @@ Download from the [releases page](https://github.com/BrogliElettorali/LeylinePri
 | Windows x64 | `LeylinePrint-1.1.3-windows-x86_64.zip` | Extract and run `leylineprint.exe`. No installer needed. |
 
 An internet connection is required — card data and images are fetched from Scryfall and MPC Fill at runtime.
+
+## Auto-update
+
+On launch the app checks GitHub Releases for a newer version. When one exists, an **Update to vX.Y.Z** button appears in the sidebar footer: one click downloads the artifact for your platform (DMG / ZIP / AppImage), replaces the app in place, and relaunches.
+
+The repository is private, so release builds embed a fine-grained personal access token (Contents: read-only, scoped to this repo) taken from the `GH_UPDATES_TOKEN` repo secret. Anyone holding a distributed binary can extract that token — keep it read-only and rotate it if a build leaks. A local build without `LEYLINEPRINT_GITHUB_TOKEN` set simply skips the check (it reports the 404 and offers Retry).
 
 ## Command line
 
@@ -54,4 +60,4 @@ cargo bundle --release         # macOS .app + .dmg
 cargo build --release --bin leylineprint   # Windows exe
 ```
 
-Windows release binaries are built by GitHub Actions: push a `v*` tag and the release workflow builds the Windows zip and attaches it, plus the committed macOS DMG, to the release.
+Release binaries are built by GitHub Actions: push a `v*` tag and the workflow builds the Windows zip, macOS DMG, and Linux AppImage, attaching each to the release.
