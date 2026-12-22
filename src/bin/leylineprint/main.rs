@@ -211,6 +211,7 @@ pub struct App {
     pub import_progress: Option<(usize, usize)>,
     pub import_open: bool,
     pub import_text: String,
+    pub import_link_url: String,
     /// Card art textures for the preview, keyed by card key.
     pub tex_cache: HashMap<String, TextureHandle>,
     /// Image files dragged in from the OS, each taking one slot after the deck-list cards.
@@ -268,6 +269,7 @@ impl Default for App {
             import_progress: None,
             import_open: false,
             import_text: String::new(),
+            import_link_url: String::new(),
             tex_cache: HashMap::new(),
             loose: Vec::new(),
             layout: SheetLayout::default(),
@@ -584,7 +586,10 @@ impl App {
         let tx = self.worker_tx();
         thread::spawn(move || {
             let result = mpcfill_search(&mpc_q);
-            let _ = tx.send(Job::MpcHits { query: mpc_q, result });
+            let _ = tx.send(Job::MpcHits {
+                query: mpc_q,
+                result,
+            });
         });
     }
 
@@ -672,7 +677,10 @@ impl App {
         thread::spawn(move || {
             let id = format!("mpc-large-{identifier}");
             let r = download(&id, &url).map(|(b, _)| b);
-            let _ = tx.send(Job::MpcPreview { identifier, result: r });
+            let _ = tx.send(Job::MpcPreview {
+                identifier,
+                result: r,
+            });
         });
     }
 
@@ -915,7 +923,8 @@ impl App {
                                 }
                                 Err(e) => {
                                     self.mpc_hits.clear();
-                                    self.log.push((false, format!("MPC Fill search failed: {e}")));
+                                    self.log
+                                        .push((false, format!("MPC Fill search failed: {e}")));
                                 }
                             }
                         }
@@ -941,7 +950,11 @@ impl App {
                         match result {
                             Ok(bytes) => {
                                 self.log.push((true, format!("✓ {name} (MPC Fill)")));
-                                self.loose.push(LooseArt { name, bytes, qty: 1 });
+                                self.loose.push(LooseArt {
+                                    name,
+                                    bytes,
+                                    qty: 1,
+                                });
                             }
                             Err(e) => self.log.push((false, format!("✗ {name}: {e}"))),
                         }
@@ -1042,8 +1055,9 @@ impl App {
     /// Decode downloaded thumbnail and hover-preview bytes into egui textures.
     pub fn load_thumbs(&mut self, ctx: &egui::Context) {
         // MPC Fill result thumbs decode regardless of any open selection
-        let done_mpc: Vec<(String, Vec<u8>)> =
-            std::mem::take(&mut self.mpc_thumb_bytes).into_iter().collect();
+        let done_mpc: Vec<(String, Vec<u8>)> = std::mem::take(&mut self.mpc_thumb_bytes)
+            .into_iter()
+            .collect();
         for (identifier, bytes) in done_mpc {
             if let Ok(img) = image::load_from_memory(&bytes) {
                 let rgba = img.to_rgba8();
@@ -1060,8 +1074,9 @@ impl App {
                 self.mpc_thumbs.insert(identifier, tex);
             }
         }
-        let done_mpc_previews: Vec<(String, Vec<u8>)> =
-            std::mem::take(&mut self.mpc_preview_bytes).into_iter().collect();
+        let done_mpc_previews: Vec<(String, Vec<u8>)> = std::mem::take(&mut self.mpc_preview_bytes)
+            .into_iter()
+            .collect();
         for (identifier, bytes) in done_mpc_previews {
             if let Ok(img) = image::load_from_memory(&bytes) {
                 let rgba = img.to_rgba8();
@@ -1582,8 +1597,8 @@ fn main() -> eframe::Result {
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(String::as_str) == Some("--dump-icon") {
         let icon = app_icon();
-        let img = image::RgbaImage::from_raw(icon.width, icon.height, icon.rgba)
-            .expect("icon buffer");
+        let img =
+            image::RgbaImage::from_raw(icon.width, icon.height, icon.rgba).expect("icon buffer");
         if let Some(path) = argv.get(2) {
             img.save(path).expect("write icon");
             println!("icon written to {path}");

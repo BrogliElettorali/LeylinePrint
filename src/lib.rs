@@ -1211,3 +1211,134 @@ pub fn build_pdf(images: &[Vec<u8>], out: &Path, layout: SheetLayout) -> Result<
     ))
     .map_err(|e| e.to_string())
 }
+
+// ---------- public deck links (Moxfield / Archidekt) ----------
+
+/// Browser UA: both sites answer script clients differently than browsers.
+const DECK_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36";
+
+static DECK_HTTP: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(45)))
+        .build()
+        .into()
+});
+
+/// Turn a public Moxfield or Archidekt deck link into deck-list text
+/// ("N Name" per line) ready for the regular import pipeline.
+pub fn fetch_deck_list_text(url: &str) -> Result<String, String> {
+    let (site, id) = deck_url_parts(url)?;
+    match site.as_str() {
+        "moxfield" => moxfield_deck_text(&id),
+        "archidekt" => archidekt_deck_text(&id),
+        _ => Err(format!("unsupported site: {site}")),
+    }
+}
+
+fn deck_url_parts(url: &str) -> Result<(String, String), String> {
+    let rest = url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.trim_start_matches("www.");
+    let id = path
+        .strip_prefix("decks/")
+        .and_then(|p| p.split('/').next())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("no deck id in link: {url}"))?;
+    let site = match host {
+        "moxfield.com" => "moxfield",
+        // archideck.com is a common misspelling of the real host
+        "archidekt.com" | "archideck.com" => "archidekt",
+        _ => return Err(format!("unsupported site: {host}")),
+    };
+    Ok((site.into(), id.into()))
+}
+
+/// Moxfield's public API, fetched with browser headers (its CDN challenges
+/// script clients otherwise). Boards hold entries with a full Scryfall card.
+fn moxfield_deck_text(id: &str) -> Result<String, String> {
+    let body = DECK_HTTP
+        .get(&format!("https://api2.moxfield.com/v3/decks/all/{id}"))
+        .header("User-Agent", DECK_UA)
+        .header("Accept", "application/json")
+        .header("Referer", "https://moxfield.com/")
+        .call()
+        .map_err(map_err)?
+        .into_body()
+        .read_to_string()
+        .map_err(map_err)?;
+
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|_| "Moxfield returned no JSON".to_string())?;
+    let mut out = Vec::new();
+    for board in ["mainboard", "sideboard", "commanders"] {
+        let Some(cards) = value
+            .pointer(&format!("/boards/{board}/cards"))
+            .and_then(|c| c.as_object())
+        else {
+            continue;
+        };
+        for entry in cards.values() {
+            let qty = entry.get("quantity").and_then(|q| q.as_u64()).unwrap_or(1);
+            let name = entry
+                .pointer("/card/name")
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty());
+            if let Some(name) = name {
+                out.push(format!("{qty} {name}"));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("no cards in the Moxfield deck".into());
+    }
+    Ok(out.join("\n"))
+}
+
+fn archidekt_deck_text(id: &str) -> Result<String, String> {
+    let body = DECK_HTTP
+        .get(&format!("https://archidekt.com/api/decks/{id}/"))
+        .header("User-Agent", DECK_UA)
+        .call()
+        .map_err(map_err)?
+        .into_body()
+        .read_to_string()
+        .map_err(map_err)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|_| "Archidekt returned no JSON".to_string())?;
+    let cards = value
+        .get("cards")
+        .and_then(|c| c.as_array())
+        .ok_or("Archidekt deck has no cards")?;
+    let mut out = Vec::new();
+    for card in cards {
+        // removed rows keep an entry with a deletion stamp
+        if card.get("deletedAt").map(|v| !v.is_null()).unwrap_or(false) {
+            continue;
+        }
+        let qty = card.get("quantity").and_then(|q| q.as_u64()).unwrap_or(1);
+        let name = card
+            .pointer("/card/displayName")
+            .and_then(|n| n.as_str())
+            .or_else(|| {
+                card.pointer("/card/oracleCard")
+                    .and_then(|o| o.get("name"))
+                    .and_then(|n| n.as_str())
+            })
+            .or_else(|| card.pointer("/card/oracleCard").and_then(|o| o.as_str()))
+            .or_else(|| card.pointer("/card/name").and_then(|n| n.as_str()))
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        if let Some(name) = name {
+            out.push(format!("{qty} {name}"));
+        }
+    }
+    if out.is_empty() {
+        return Err("no cards in the Archidekt deck".into());
+    }
+    Ok(out.join("\n"))
+}

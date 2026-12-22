@@ -336,7 +336,9 @@ pub fn apply(ctx: &egui::Context) {
     let mut beleren_data =
         egui::FontData::from_owned(include_bytes!("../../../fonts/Beleren2016-Bold.ttf").to_vec());
     beleren_data.tweak.y_offset_factor = 0.15;
-    fonts.font_data.insert("beleren-bold".to_owned(), beleren_data.into());
+    fonts
+        .font_data
+        .insert("beleren-bold".to_owned(), beleren_data.into());
     let mut fam = vec!["beleren-bold".to_owned()];
     fam.extend(fallback.iter().cloned());
     fonts.families.insert(beleren_family.clone(), fam);
@@ -355,11 +357,13 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.interact_size = egui::vec2(s.spacing.interact_size.x, 24.0);
         s.spacing.scroll.bar_width = 8.0;
         s.spacing.scroll.floating = true;
-        s.text_styles.insert(egui::TextStyle::Heading, beleren(20.0));
+        s.text_styles
+            .insert(egui::TextStyle::Heading, beleren(20.0));
         s.text_styles.insert(egui::TextStyle::Body, beleren(13.0));
         s.text_styles.insert(egui::TextStyle::Button, beleren(12.5));
         s.text_styles.insert(egui::TextStyle::Small, beleren(11.0));
-        s.text_styles.insert(egui::TextStyle::Monospace, beleren(12.0));
+        s.text_styles
+            .insert(egui::TextStyle::Monospace, beleren(12.0));
         s.interaction.tooltip_delay = 0.35;
     });
 }
