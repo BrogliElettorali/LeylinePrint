@@ -19,8 +19,8 @@ Grab the latest build from the [releases page](https://github.com/BrogliElettora
 
 | Platform | File | How to run |
 |----------|------|------------|
-| macOS (Apple Silicon) | `LeylinePrint-1.1.4-macos.dmg` | Open the DMG, drag the app to Applications. The app is not notarized, so on first launch right-click → **Open** to bypass Gatekeeper. |
-| Windows x64 | `LeylinePrint-1.1.4-windows-x86_64.zip` | Extract and run `leylineprint.exe`. No installer needed. |
+| macOS (Apple Silicon) | `LeylinePrint-1.1.5-macos.dmg` | Open the DMG, drag the app to Applications. The app is not notarized, so on first launch right-click → **Open** to bypass Gatekeeper. |
+| Windows x64 | `LeylinePrint-1.1.5-windows-x86_64.zip` | Extract and run `leylineprint.exe`. No installer needed. |
 
 An internet connection is required — card data and images are fetched from Scryfall and MPC Fill at runtime.
 
@@ -74,9 +74,10 @@ Release binaries are built by GitHub Actions and locally — see [Releasing](#re
    Verify before uploading: `plutil -extract CFBundleShortVersionString raw -o - target/release/bundle/osx/Leyline\ Print.app/Contents/Info.plist` must print the new version.
 4. `gh release upload v<ver> LeylinePrint-<ver>-macos.dmg`
 
-### Linux / AppImage pitfalls
+### Pitfalls
 
-Past release failures (runs of 2026-12-22/23) and their fixes — don't repeat these:
+Past release failures (runs of 2026-12-22/23) and the icon bug of 2026-12-23 — don't repeat these:
 
 - **`PermissionsExt` (E0599) breaks the Linux build only.** `src/bin/leylineprint/updater.rs` uses `fs::Permissions::from_mode`, which needs `use std::os::unix::fs::PermissionsExt;`. That import lives inside the `#[cfg(target_os = "linux")]` block, so macOS builds never catch a missing import — the error only appears in the Linux CI job. When touching platform-gated code, review it against every target before tagging.
+- **Transparent icon padding renders as a grey frame while the app is closed.** The Dock composites a light-grey rounded-rect placeholder under an icns's transparent pixels only when the app is *not* running; running, the same transparency shows the dark Dock background, so the icon appears to change between states. `assets/icon.icns` is therefore fully opaque — the area outside the superellipse is filled with the tile's gradient. Keep it that way.
 - **Missing `AppRun` breaks `appimagetool`.** The first AppImage job (commit `73b6578`) put the `.desktop` file at the AppDir root and ran linuxdeploy without `--desktop-file`/`--icon-file`; appimagetool then rejected the AppDir with "AppRun does not exist (or is a broken symlink)". The working layout: desktop entry under `usr/share/applications/`, icon at both the AppDir root and `usr/share/icons/hicolor/256x256/apps/`, and `--desktop-file` + `--icon-file` passed explicitly to linuxdeploy.
