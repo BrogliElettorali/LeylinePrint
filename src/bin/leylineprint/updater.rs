@@ -368,7 +368,11 @@ fn ps_escape(p: &Path) -> String {
 
 #[cfg(target_os = "linux")]
 fn install(artifact: &Path) -> Result<(), String> {
-    use std::{os::unix::process::CommandExt, path::PathBuf};
+    use std::{
+        fs::PermissionsExt,
+        os::unix::process::CommandExt,
+        path::PathBuf,
+    };
 
     let appimage = std::env::var("APPIMAGE")
         .map_err(|_| "not running as an AppImage — install the update manually")?;
