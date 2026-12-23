@@ -1277,42 +1277,6 @@ fn footer(app: &mut App, ui: &mut egui::Ui) {
         );
     }
 
-    // auto-update row: offered once the first-frame check finds a newer release
-    match app.update.clone() {
-        updater::State::Available { found } => {
-            let label = format!("Update to {}", found.tag);
-            ui.add_space(6.0);
-            if ui
-                .add(theme::secondary_button(ui.ctx(), &label))
-                .clicked()
-            {
-                app.start_update();
-            }
-        }
-        updater::State::Downloading { percent, .. } => {
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(format!("Downloading update… {percent:.0}%"))
-                    .font(theme::beleren(11.0))
-                    .color(p.weak),
-            );
-        }
-        updater::State::Failed(e) => {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(e)
-                        .font(theme::beleren(11.0))
-                        .color(p.weak),
-                );
-                if ui.add(theme::text_button(ui.ctx(), "Retry", p.accent)).clicked() {
-                    app.check_for_update();
-                }
-            });
-        }
-        _ => {}
-    }
-
     ui.add_space(8.0);
     let has_content = !app.cards.is_empty() || !app.loose.is_empty();
     ui.horizontal(|ui| {
@@ -1394,7 +1358,88 @@ fn view_bar(app: &mut App, ui: &mut egui::Ui) {
         if theme::glyph_button(ui, theme::Glyph::Plus, "Zoom in").clicked() {
             app.zoom = (app.zoom + 0.1).min(3.0);
         }
+
+        // hairline divider
+        let (line, _) = ui.allocate_exact_size(egui::vec2(9.0, 18.0), egui::Sense::hover());
+        ui.painter().line_segment(
+            [
+                egui::pos2(line.center().x, line.top() + 2.0),
+                egui::pos2(line.center().x, line.bottom() - 2.0),
+            ],
+            Stroke::new(1.0, p.hairline),
+        );
+
+        update_button(app, ui);
     });
+}
+
+/// Compact update control at the right end of the view bar: checks GitHub
+/// Releases on click, turns into the download offer once a newer release
+/// exists, and reports progress while installing.
+fn update_button(app: &mut App, ui: &mut egui::Ui) {
+    let p = theme::palette(ui.ctx());
+    let (label, color, fill, enabled, tip) = match &app.update {
+        updater::State::Idle => (
+            "Check updates".to_string(),
+            p.text,
+            p.field,
+            true,
+            "Look for a newer release on GitHub".to_string(),
+        ),
+        updater::State::Checking => (
+            "Checking…".to_string(),
+            p.tertiary,
+            p.field,
+            false,
+            String::new(),
+        ),
+        updater::State::UpToDate => (
+            format!("Up to date · v{}", updater::CURRENT),
+            p.weak,
+            p.field,
+            true,
+            "Check again".to_string(),
+        ),
+        updater::State::Available { found } => (
+            format!("Update to {}", found.tag),
+            p.accent_text,
+            p.accent,
+            true,
+            format!("Download {} ({:.1} MB)", found.name, found.size as f32 / 1_048_576.0),
+        ),
+        updater::State::Downloading { percent, .. } => (
+            format!("Updating… {percent:.0}%"),
+            p.weak,
+            p.field,
+            false,
+            String::new(),
+        ),
+        updater::State::Failed(e) => (
+            "Update failed".to_string(),
+            p.err,
+            p.field,
+            true,
+            e.clone(),
+        ),
+    };
+    let btn = egui::Button::new(
+        egui::RichText::new(&label)
+            .font(theme::beleren(11.0))
+            .color(color),
+    )
+    .fill(fill)
+    .corner_radius(CornerRadius::same(8))
+    .stroke(Stroke::NONE)
+    .min_size(egui::vec2(0.0, 24.0));
+    let resp = ui.add_enabled(enabled, btn);
+    let resp = if !tip.is_empty() { resp.on_hover_text(tip) } else { resp };
+    if resp.clicked() {
+        if matches!(app.update, updater::State::Available { .. }) {
+            app.start_update();
+        } else {
+            app.check_for_update();
+        }
+    }
 }
 
 fn layout_switch(app: &mut App, ui: &mut egui::Ui) {

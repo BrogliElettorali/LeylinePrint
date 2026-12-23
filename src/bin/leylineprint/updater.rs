@@ -1,16 +1,7 @@
 //! Self-update via GitHub Releases.
 //!
-//! The repo is private, so the update check and asset downloads need a
-//! fine-grained PAT (Contents: read-only, scoped to this repo) embedded at
-//! build time:
-//!
-//! ```sh
-//! LEYLINEPRINT_GITHUB_TOKEN=github_pat_… cargo build --release
-//! ```
-//!
-//! The token is read with `option_env!` so it never lands in the source tree.
-//! Anyone holding the binary can extract it — keep it read-only and
-//! repo-scoped, and rotate it if a build leaks.
+//! The repo is public: the latest-release check and the asset downloads are
+//! plain unauthenticated GitHub API calls.
 
 use std::{
     fs,
@@ -25,8 +16,6 @@ use serde_json::Value;
 
 /// Update source repository (owner/name).
 pub const REPO: &str = "BrogliElettorali/LeylinePrint";
-/// Build-time embedded token. Unset or empty means no token.
-const TOKEN: Option<&str> = option_env!("LEYLINEPRINT_GITHUB_TOKEN");
 /// This build's version, compared against the latest release tag.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
@@ -61,10 +50,6 @@ pub enum State {
     Failed(String),
 }
 
-fn token() -> Option<&'static str> {
-    TOKEN.filter(|t| !t.is_empty())
-}
-
 fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
@@ -96,22 +81,14 @@ pub fn check() -> Result<Option<Found>, String> {
         return Ok(None);
     }
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let mut req = agent(Duration::from_secs(20))
+    let req = agent(Duration::from_secs(20))
         .get(&url)
         .header("User-Agent", &format!("LeylinePrint/{CURRENT}"))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Some(t) = token() {
-        req = req.header("Authorization", &format!("Bearer {t}"));
-    }
-    let resp = req.call().map_err(|e| match e {
-        ureq::Error::StatusCode(404) => {
-            "update check failed: HTTP 404 — repo is private and this build has no \
-             embedded token (rebuild with LEYLINEPRINT_GITHUB_TOKEN)"
-                .to_string()
-        }
-        other => format!("update check failed: {other}"),
-    })?;
+    let resp = req
+        .call()
+        .map_err(|e| format!("update check failed: {e}"))?;
     let text = resp
         .into_body()
         .read_to_string()
@@ -188,13 +165,10 @@ fn run(found: &Found, tx: &Sender<Job>) -> Result<(), String> {
 }
 
 fn download(found: &Found, dest: &Path, tx: &Sender<Job>) -> Result<(), String> {
-    let mut req = agent(Duration::from_secs(600))
+    let req = agent(Duration::from_secs(600))
         .get(&found.url)
         .header("User-Agent", &format!("LeylinePrint/{CURRENT}"))
         .header("Accept", "application/octet-stream");
-    if let Some(t) = token() {
-        req = req.header("Authorization", &format!("Bearer {t}"));
-    }
     let resp = req
         .call()
         .map_err(|e| format!("download failed: {e}"))?;

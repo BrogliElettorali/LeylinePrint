@@ -15,20 +15,18 @@ Printable A4 proxy sheets for Magic: The Gathering cards, powered by [Scryfall](
 
 ## Install
 
-The repo is private, so the [releases page](https://github.com/BrogliElettorali/LeylinePrint/releases/latest) needs GitHub access — sign in with an account that can see the repo, or get the file from the maintainer. Existing installs update themselves; see [Auto-update](#auto-update).
+Grab the latest build from the [releases page](https://github.com/BrogliElettorali/LeylinePrint/releases/latest). Existing installs update themselves; see [Auto-update](#auto-update).
 
 | Platform | File | How to run |
 |----------|------|------------|
-| macOS (Apple Silicon) | `LeylinePrint-1.1.3-macos.dmg` | Open the DMG, drag the app to Applications. The app is not notarized, so on first launch right-click → **Open** to bypass Gatekeeper. |
-| Windows x64 | `LeylinePrint-1.1.3-windows-x86_64.zip` | Extract and run `leylineprint.exe`. No installer needed. |
+| macOS (Apple Silicon) | `LeylinePrint-1.1.4-macos.dmg` | Open the DMG, drag the app to Applications. The app is not notarized, so on first launch right-click → **Open** to bypass Gatekeeper. |
+| Windows x64 | `LeylinePrint-1.1.4-windows-x86_64.zip` | Extract and run `leylineprint.exe`. No installer needed. |
 
 An internet connection is required — card data and images are fetched from Scryfall and MPC Fill at runtime.
 
 ## Auto-update
 
-On launch the app checks GitHub Releases for a newer version. When one exists, an **Update to vX.Y.Z** button appears in the sidebar footer: one click downloads the artifact for your platform (DMG / ZIP / AppImage), replaces the app in place, and relaunches.
-
-The repository is private, so release builds embed a fine-grained personal access token (Contents: read-only, scoped to this repo) taken from the `GH_UPDATES_TOKEN` repo secret. Anyone holding a distributed binary can extract that token — keep it read-only and rotate it if a build leaks. A local build without `LEYLINEPRINT_GITHUB_TOKEN` set simply skips the check (it reports the 404 and offers Retry).
+The **Check updates** button at the top right of the window queries GitHub Releases for a newer version. When one exists it turns into **Update to vX.Y.Z**: one click downloads the artifact for your platform (DMG / ZIP / AppImage), replaces the app in place, and relaunches. The repo is public, so the check needs no credentials.
 
 ## Command line
 

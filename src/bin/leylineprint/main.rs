@@ -234,7 +234,7 @@ pub struct App {
     pub hover_frame_meta: Option<(String, String)>,
     /// macOS vibrancy view installed on the first frame.
     vibrancy_done: bool,
-    /// Self-update state, driven by the GitHub Releases check on first frame.
+    /// Self-update state, driven by the view bar's Check updates button.
     pub update: updater::State,
 }
 
@@ -1213,11 +1213,6 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain();
-
-        // kick off the update check once, on the first frame
-        if matches!(self.update, updater::State::Idle) {
-            self.check_for_update();
-        }
 
         // install the frosted-glass backdrop once, behind the transparent layer
         #[cfg(target_os = "macos")]
