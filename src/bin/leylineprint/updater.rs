@@ -369,8 +369,7 @@ fn ps_escape(p: &Path) -> String {
 #[cfg(target_os = "linux")]
 fn install(artifact: &Path) -> Result<(), String> {
     use std::{
-        fs::PermissionsExt,
-        os::unix::process::CommandExt,
+        os::unix::{fs::PermissionsExt, process::CommandExt},
         path::PathBuf,
     };
 
