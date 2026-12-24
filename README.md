@@ -47,37 +47,3 @@ Example:
 ```sh
 leylineprint-cli "Counterspell" -n 4 -o proxies.pdf
 ```
-
-## Build from source
-
-Requires Rust (edition 2024) and, for the macOS `.app`, `cargo-bundle`.
-
-```sh
-cargo build --release          # GUI + CLI
-cargo bundle --release         # macOS .app + .dmg
-cargo build --release --bin leylineprint   # Windows exe
-```
-
-Release binaries are built by GitHub Actions and locally — see [Releasing](#releasing).
-
-## Releasing
-
-**The macOS DMG is always built locally; the Windows zip and Linux AppImage come from GitHub Actions.** Don't rely on the workflow's macOS job — it has been cancelled while queued — and if it ever does run after you've uploaded the local DMG, cancel it (or re-upload with `--clobber`) so the local build stays the source of truth.
-
-1. Bump `version` in `Cargo.toml` (all three places) and the filenames in the install table above.
-2. Commit, then `git tag v<ver> && git push origin master && git push origin v<ver>` — the `v*` tag triggers the Windows and Linux jobs.
-3. Build the DMG locally:
-   ```sh
-   cargo bundle --release --bin leylineprint
-   cp target/release/bundle/dmg/Leyline\ Print.dmg LeylinePrint-<ver>-macos.dmg
-   ```
-   Verify before uploading: `plutil -extract CFBundleShortVersionString raw -o - target/release/bundle/osx/Leyline\ Print.app/Contents/Info.plist` must print the new version.
-4. `gh release upload v<ver> LeylinePrint-<ver>-macos.dmg`
-
-### Pitfalls
-
-Past release failures (runs of 2026-12-22/23) and the icon bug of 2026-12-23 — don't repeat these:
-
-- **`PermissionsExt` (E0599) breaks the Linux build only.** `src/bin/leylineprint/updater.rs` uses `fs::Permissions::from_mode`, which needs `use std::os::unix::fs::PermissionsExt;`. That import lives inside the `#[cfg(target_os = "linux")]` block, so macOS builds never catch a missing import — the error only appears in the Linux CI job. When touching platform-gated code, review it against every target before tagging.
-- **Transparent icon padding renders as a grey frame while the app is closed.** The Dock composites a light-grey rounded-rect placeholder under an icns's transparent pixels only when the app is *not* running; running, the same transparency shows the dark Dock background, so the icon appears to change between states. `assets/icon.icns` is therefore fully opaque — the area outside the superellipse is filled with the tile's gradient. Keep it that way.
-- **Missing `AppRun` breaks `appimagetool`.** The first AppImage job (commit `73b6578`) put the `.desktop` file at the AppDir root and ran linuxdeploy without `--desktop-file`/`--icon-file`; appimagetool then rejected the AppDir with "AppRun does not exist (or is a broken symlink)". The working layout: desktop entry under `usr/share/applications/`, icon at both the AppDir root and `usr/share/icons/hicolor/256x256/apps/`, and `--desktop-file` + `--icon-file` passed explicitly to linuxdeploy.
