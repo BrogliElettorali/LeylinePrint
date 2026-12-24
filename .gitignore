@@ -3,3 +3,6 @@ cache/
 .DS_Store
 pi-session-*.html
 agents.md
+*.dmg
+*.zip
+*.AppImage
