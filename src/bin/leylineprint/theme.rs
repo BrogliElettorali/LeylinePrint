@@ -229,6 +229,72 @@ pub enum Glyph {
     Close,
 }
 
+/// The theme a click should switch to: the opposite of the active one.
+pub fn toggled_preference(current: Theme) -> ThemePreference {
+    if matches!(current, Theme::Dark) {
+        ThemePreference::Light
+    } else {
+        ThemePreference::Dark
+    }
+}
+
+/// Moon (dark mode) / sun (light mode) toggle at the right end of the view
+/// bar. Overrides the OS appearance until clicked again; `apply` registers
+/// visuals for both themes, so `set_theme` swaps the whole palette at once.
+pub fn theme_toggle_button(ui: &mut egui::Ui) {
+    let p = palette(ui.ctx());
+    let dark = matches!(ui.ctx().theme(), Theme::Dark);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 24.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), p.hover);
+    }
+    let c = if resp.hovered() { p.text } else { p.weak };
+    let stroke = Stroke::new(1.5, c);
+    let center = rect.center();
+    if dark {
+        // sun: circle + eight rays
+        ui.painter().circle_stroke(center, 5.0, stroke);
+        for i in 0..8 {
+            let a = (i as f32 / 8.0) * std::f32::consts::TAU;
+            let (sin, cos) = a.sin_cos();
+            ui.painter().line_segment(
+                [
+                    center + egui::vec2(cos * 7.5, sin * 7.5),
+                    center + egui::vec2(cos * 10.0, sin * 10.0),
+                ],
+                stroke,
+            );
+        }
+    } else {
+        // crescent: two sampled arcs joined at their ends (egui has no arc
+        // primitive), inner arc offset up-right to carve the bite.
+        // sweep 45° -> 315° (the long way, through the left side, in
+        // y-down screen coordinates)
+        let arc = |c: egui::Pos2, r: f32| -> Vec<egui::Pos2> {
+            (0..=12)
+                .map(|i| {
+                    let rad = (45.0 + (i as f32 / 12.0) * 270.0).to_radians();
+                    c + egui::vec2(rad.cos() * r, rad.sin() * r)
+                })
+                .collect()
+        };
+        let outer = arc(center, 5.5);
+        let inner = arc(center + egui::vec2(2.2, -1.6), 4.6);
+        let mut pts = outer;
+        pts.extend(inner.into_iter().rev());
+        ui.painter().line(pts, stroke);
+    }
+    if resp.clicked() {
+        ui.ctx().set_theme(toggled_preference(ui.ctx().theme()));
+    }
+    resp.on_hover_text(if dark {
+        "Switch to light mode"
+    } else {
+        "Switch to dark mode"
+    });
+}
+
 // ---------- theme application ----------
 
 fn widgets(p: &Palette) -> egui::style::Widgets {
@@ -366,4 +432,15 @@ pub fn apply(ctx: &egui::Context) {
             .insert(egui::TextStyle::Monospace, beleren(12.0));
         s.interaction.tooltip_delay = 0.35;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_flips_dark_and_light() {
+        assert_eq!(toggled_preference(Theme::Dark), ThemePreference::Light);
+        assert_eq!(toggled_preference(Theme::Light), ThemePreference::Dark);
+    }
 }

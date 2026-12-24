@@ -38,6 +38,16 @@ pub fn deck_key(name: &str, set: &Option<String>, coll: &Option<String>) -> Stri
     )
 }
 
+/// Display label for an unfetched card in the import failures box,
+/// e.g. "Counterspell (dsc #83)" or just "Counterspell".
+pub fn failure_label(name: &str, set: &Option<String>, coll: &Option<String>) -> String {
+    match (set, coll) {
+        (Some(set), Some(coll)) => format!("{name} ({set} #{coll})"),
+        (Some(set), None) => format!("{name} ({set})"),
+        _ => name.to_string(),
+    }
+}
+
 /// One card in the deck: the resolved Scryfall card plus its downloaded art.
 pub struct CardEntry {
     pub name: String,
@@ -143,6 +153,7 @@ pub enum Job {
     MpcArt {
         identifier: String,
         name: String,
+        qty: u32,
         result: Result<Vec<u8>, String>,
     },
     Printings {
@@ -196,6 +207,10 @@ pub struct App {
     pub mpc_hits: Vec<MpcHit>,
     /// Card whose artwork strip is open, as a `searchq` group key.
     pub mpc_group: Option<String>,
+    /// Artwork picked in the strip, awaiting the Add to Deck row (identifier).
+    pub mpc_pick: Option<String>,
+    /// Copies to add of the picked MPC artwork.
+    pub mpc_qty: u32,
     last_mpc_search: Option<Instant>,
     /// Result thumbnails keyed by identifier.
     pub mpc_thumbs: HashMap<String, TextureHandle>,
@@ -214,6 +229,11 @@ pub struct App {
     pub import_open: bool,
     pub import_text: String,
     pub import_link_url: String,
+    /// Cards from the current import batch that could not be fetched,
+    /// shown in the red box in the import window.
+    pub import_failures: Vec<String>,
+    /// A queue_lines batch is still resolving (SyncDone clears it).
+    import_inflight: bool,
     /// Card art textures for the preview, keyed by card key.
     pub tex_cache: HashMap<String, TextureHandle>,
     /// Image files dragged in from the OS, each taking one slot after the deck-list cards.
@@ -260,6 +280,8 @@ impl Default for App {
             mpc_searching: false,
             mpc_hits: Vec::new(),
             mpc_group: None,
+            mpc_pick: None,
+            mpc_qty: 1,
             last_mpc_search: None,
             mpc_thumbs: HashMap::new(),
             mpc_thumb_bytes: HashMap::new(),
@@ -274,6 +296,8 @@ impl Default for App {
             import_open: false,
             import_text: String::new(),
             import_link_url: String::new(),
+            import_failures: Vec::new(),
+            import_inflight: false,
             tex_cache: HashMap::new(),
             loose: Vec::new(),
             layout: SheetLayout::default(),
@@ -385,6 +409,8 @@ impl App {
         if jobs.is_empty() {
             return 0;
         }
+        self.import_failures.clear();
+        self.import_inflight = true;
         self.pending = jobs;
         self.import_progress = Some((0, self.pending.len()));
         self.busy = true;
@@ -651,6 +677,7 @@ impl App {
         self.last_mpc_search = Some(Instant::now());
         self.mpc_searching = true;
         self.mpc_group = None;
+        self.mpc_pick = None;
         self.query.clear();
         self.fired.clear();
         self.card_hits.clear();
@@ -668,20 +695,23 @@ impl App {
         });
     }
 
-    /// Add an MPC Fill artwork to the deck as loose art, downloading its
-    /// original file in the background.
-    pub fn pick_mpc_art(&mut self, hit: &MpcHit) {
+    /// Add `qty` copies of an MPC Fill artwork to the deck as loose art.
+    /// The original file is downloaded and cropped once (mpcfill_download
+    /// caches it); the copies are duplicates of that single crop.
+    pub fn add_mpc_art(&mut self, hit: &MpcHit, qty: u32) {
         if self.mpc_art_inflight.contains(&hit.identifier) {
             return;
         }
         self.mpc_art_inflight.insert(hit.identifier.clone());
         let hit = hit.clone();
+        let qty = qty.max(1);
         let tx = self.worker_tx();
         thread::spawn(move || {
             let result = mpcfill_download(&hit);
             let _ = tx.send(Job::MpcArt {
                 identifier: hit.identifier.clone(),
                 name: hit.name.clone(),
+                qty,
                 result,
             });
         });
@@ -925,7 +955,8 @@ impl App {
                 })
             })
             .collect();
-        let loose: Vec<Vec<u8>> = self.loose.iter().map(|a| a.bytes.clone()).collect();
+        let loose: Vec<(Vec<u8>, u32)> =
+            self.loose.iter().map(|a| (a.bytes.clone(), a.qty)).collect();
         if entries.is_empty() && loose.is_empty() {
             self.log
                 .push((false, "add some cards or drop image files first".into()));
@@ -949,7 +980,12 @@ impl App {
                 }
                 let _ = tx.send(Job::CardOk { name: name.clone() });
             }
-            images.extend(loose);
+            // one crop, duplicated per copy — as the sheet preview already does
+            for (bytes, qty) in &loose {
+                for _ in 0..*qty {
+                    images.push(bytes.clone());
+                }
+            }
             if images.is_empty() {
                 let _ = tx.send(Job::Pdf(Err("no card images".into())));
                 return;
@@ -1018,16 +1054,20 @@ impl App {
                     Job::MpcArt {
                         identifier,
                         name,
+                        qty,
                         result,
                     } => {
                         self.mpc_art_inflight.remove(&identifier);
+                        if self.mpc_pick.as_deref() == Some(identifier.as_str()) {
+                            self.mpc_pick = None;
+                        }
                         match result {
                             Ok(bytes) => {
                                 self.log.push((true, format!("✓ {name} (MPC Fill)")));
                                 self.loose.push(LooseArt {
                                     name,
                                     bytes,
-                                    qty: 1,
+                                    qty,
                                 });
                             }
                             Err(e) => self.log.push((false, format!("✗ {name}: {e}"))),
@@ -1093,12 +1133,25 @@ impl App {
                                 self.log
                                     .push((true, format!("✓ {name} ({set_code}){faces}")));
                             }
-                            Err(e) => self.log.push((false, format!("✗ {name}: {e}"))),
+                            Err(e) => {
+                                self.log.push((false, format!("✗ {name}: {e}")));
+                                self.import_failures.push(failure_label(
+                                    &name, &set, &coll,
+                                ));
+                            }
                         }
                     }
                     Job::SyncDone => {
                         self.busy = false;
                         self.import_progress = None;
+                        if self.import_inflight {
+                            self.import_inflight = false;
+                            // a clean import dismisses itself; failures stay
+                            // open in the import window until the user closes it
+                            if self.import_failures.is_empty() {
+                                self.import_open = false;
+                            }
+                        }
                     }
                     Job::SyncTick => {
                         if let Some((done, total)) = &mut self.import_progress {
@@ -1327,6 +1380,12 @@ fn selftest() -> eframe::Result {
     for (idx, width) in [400.0_f32, 700.0, 1100.0].into_iter().enumerate() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
+        // alternate light/dark so both theme-toggle icons render headlessly
+        ctx.set_theme(if idx % 2 == 0 {
+            egui::ThemePreference::Light
+        } else {
+            egui::ThemePreference::Dark
+        });
         let mut app = App::default();
         app.selected = Some(Selected {
             name: "Counterspell".into(),
@@ -1393,6 +1452,12 @@ fn selftest() -> eframe::Result {
             .collect();
         app.mpc_art_inflight.insert("mpc-id-1".into());
         app.mpc_thumb_bytes.insert("mpc-id-0".into(), tiny_png());
+        // one loose (MPC Fill) artwork row, so loose_row renders headlessly
+        app.loose.push(LooseArt {
+            name: "Counterspell".into(),
+            bytes: tiny_png(),
+            qty: 1,
+        });
         app.mpc_group = (idx % 2 == 1).then(|| "island".to_string());
         app.load_thumbs(&ctx);
         let mut out = ctx.run_ui(
@@ -1407,6 +1472,12 @@ fn selftest() -> eframe::Result {
                 egui::CentralPanel::default().show(ui, |ui| views::canvas(&mut app, ui));
                 views::sidebar_area(&mut app, ui.ctx());
                 views::view_bar_area(&mut app, ui.ctx());
+                app.import_open = true;
+                app.import_failures = vec![
+                    "Counterspell (dsc #83)".to_string(),
+                    "Not A Card".to_string(),
+                ];
+                views::import_window(&mut app, ui.ctx());
             },
         );
         out.textures_delta.clear();
@@ -1627,13 +1698,14 @@ fn mpc_pipe_test() -> eframe::Result {
                 app.mpc_thumbs.len()
             );
             let hit = app.mpc_hits[0].clone();
-            app.pick_mpc_art(&hit);
+            app.add_mpc_art(&hit, 3);
             picked = true;
         }
-        if picked && !app.loose.is_empty() && !hovering {
+        if picked && app.loose.first().is_some_and(|a| a.qty == 3) && !hovering {
             println!(
-                "OK: artwork in deck ({} loose, {} thumbs, log: {:?})",
+                "OK: artwork in deck ({} loose, qty {}, {} thumbs, log: {:?})",
                 app.loose.len(),
+                app.loose[0].qty,
                 app.mpc_thumbs.len(),
                 app.log
             );
@@ -1722,4 +1794,22 @@ fn main() -> eframe::Result {
             Ok(Box::new(App::default()))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_label_includes_set_and_coll() {
+        assert_eq!(
+            failure_label("Counterspell", &Some("dsc".into()), &Some("83".into())),
+            "Counterspell (dsc #83)"
+        );
+        assert_eq!(
+            failure_label("Counterspell", &Some("dsc".into()), &None),
+            "Counterspell (dsc)"
+        );
+        assert_eq!(failure_label("Counterspell", &None, &None), "Counterspell");
+    }
 }

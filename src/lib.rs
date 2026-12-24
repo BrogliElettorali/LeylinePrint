@@ -353,9 +353,35 @@ pub fn card_faces(card: &serde_json::Value) -> Result<Vec<(String, String)>, Str
     Ok(out)
 }
 
+/// Absolute, user-writable cache dir, independent of the process CWD.
+/// `cargo run` runs from the repo root, but a Dock-launched .app has CWD `/`,
+/// so a relative `cache/` failed there (EACCES creating `/cache`) and every
+/// uncached download — thumbnails, previews, sheet cards — errored out.
+fn cache_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("leylineprint").join("cache");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Library/Caches/com.leylineprint.app");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+            return PathBuf::from(xdg).join("leylineprint");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".cache").join("leylineprint");
+        }
+    }
+    std::env::temp_dir().join("leylineprint-cache")
+}
+
 /// Download with local cache; returns (bytes, card id).
 pub fn download(id: &str, uri: &str) -> Result<(Vec<u8>, String), String> {
-    let cache = PathBuf::from("cache").join(format!("{id}.png"));
+    let dir = cache_dir();
+    let cache = dir.join(format!("{id}.png"));
     if cache.exists() {
         return Ok((fs::read(&cache).map_err(|e| e.to_string())?, id.to_string()));
     }
@@ -367,7 +393,7 @@ pub fn download(id: &str, uri: &str) -> Result<(Vec<u8>, String), String> {
         .into_body()
         .read_to_vec()
         .map_err(map_err)?;
-    fs::create_dir_all("cache").map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     fs::write(&cache, &buf).map_err(|e| e.to_string())?;
     Ok((buf, id.to_string()))
 }
@@ -898,25 +924,53 @@ pub fn mpcfill_groups(hits: &[MpcHit]) -> Vec<MpcGroup> {
     out
 }
 
-/// Default output size of MPCFILL_Edge_remover (JohnnyEch0/MPCFILL_Edge_remover).
-const MPC_TRIM_W: u32 = 1490;
-const MPC_TRIM_H: u32 = 2080;
+/// Final card size in inches (bwsinger/mpc-auto-crop); the bleed is
+/// 1/8 inch per side.
+const MPC_CARD_H_IN: f32 = 3.46457;
+const MPC_BLEED_IN: f32 = 0.125;
+/// Output height as a fraction of the cropped height (its `--scale` default).
+const MPC_TRIM_SCALE: f32 = 0.5;
 
-/// Strip the MPC Fill bleed border and normalise the size, reproducing
-/// MPCFILL_Edge_remover's default pass: crop a margin of
-/// `round(0.12 * min(w/2.72, h/3.7))` off every side, then resize to
-/// 1490×2080 with a Lanczos filter.
+/// Strip the MPC Fill bleed border, reproducing bwsinger/mpc-auto-crop:
+/// crop exactly 1/8 inch off every side (derived from the height), mask
+/// the rounded corners (radius 1/8 inch, transparent), then shrink to
+/// half height with aspect preserved and a Lanczos filter. The old
+/// heuristic margin under-cropped by a few percent, leaving a bleed
+/// fringe, and forced a fixed 1490×2080 output.
 pub fn mpcfill_trim(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
-    let (w, h) = (img.width(), img.height());
-    let c = (0.12f32 * ((w as f32) / 2.72).min((h as f32) / 3.7)).round() as u32;
-    if 2 * c >= w || 2 * c >= h {
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| e.to_string())?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    // 1/8 inch in pixels, from the height (card + bleed)
+    let c = ((h as f32 / (MPC_CARD_H_IN + MPC_BLEED_IN)) / 8.0).round() as u32;
+    if c == 0 || 2 * c >= w || 2 * c >= h {
         return Err("image too small to trim".to_string());
     }
-    let img = img.crop_imm(c, c, w - 2 * c, h - 2 * c);
-    let img = img.resize_exact(
-        MPC_TRIM_W,
-        MPC_TRIM_H,
+    let mut img = image::DynamicImage::ImageRgba8(img)
+        .crop_imm(c, c, w - 2 * c, h - 2 * c)
+        .into_rgba8();
+    // rounded-corner mask: opaque inside a rect whose corners are quarter
+    // circles of radius c, transparent outside
+    let (cw, ch) = img.dimensions();
+    let r = c as f32;
+    for y in 0..ch {
+        for x in 0..cw {
+            let cx = (x as f32).clamp(r, cw as f32 - 1.0 - r);
+            let cy = (y as f32).clamp(r, ch as f32 - 1.0 - r);
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            img.get_pixel_mut(x, y)[3] = if dx * dx + dy * dy <= r * r {
+                255
+            } else {
+                0
+            };
+        }
+    }
+    let target_h = ((ch as f32 * MPC_TRIM_SCALE).round() as u32).max(1);
+    let img = image::DynamicImage::ImageRgba8(img).resize(
+        u32::MAX,
+        target_h,
         image::imageops::FilterType::Lanczos3,
     );
     let mut out = Vec::new();
@@ -928,8 +982,11 @@ pub fn mpcfill_trim(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// Download the original file of an MPC Fill hit and trim its bleed border
 /// (see `mpcfill_trim`); the trimmed bytes are cached locally.
 pub fn mpcfill_download(hit: &MpcHit) -> Result<Vec<u8>, String> {
-    let id = format!("mpc-trim-{}", hit.identifier);
-    let cache = PathBuf::from("cache").join(format!("{id}.png"));
+    // v2: the trim algorithm changed (1/8" crop + rounded mask); old
+    // cached crops would otherwise keep being served
+    let id = format!("mpc-trim-v2-{}", hit.identifier);
+    let dir = cache_dir();
+    let cache = dir.join(format!("{id}.png"));
     if cache.exists() {
         return Ok(fs::read(&cache).map_err(|e| e.to_string())?);
     }
@@ -942,7 +999,7 @@ pub fn mpcfill_download(hit: &MpcHit) -> Result<Vec<u8>, String> {
         .read_to_vec()
         .map_err(map_err)?;
     let trimmed = mpcfill_trim(&buf)?;
-    fs::create_dir_all("cache").map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     fs::write(&cache, &trimmed).map_err(|e| e.to_string())?;
     Ok(trimmed)
 }
@@ -950,6 +1007,13 @@ pub fn mpcfill_download(hit: &MpcHit) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_dir_is_absolute() {
+        // A relative cache/ broke the bundled .app: its CWD is `/`, not the
+        // repo root `cargo run` starts from.
+        assert!(cache_dir().is_absolute(), "{:?}", cache_dir());
+    }
 
     #[test]
     fn grid_is_centered_and_slots_fit_page() {
@@ -1056,12 +1120,13 @@ mod tests {
 
     #[test]
     fn mpcfill_trim_crops_bleed_and_resizes() {
-        // 272×370 → margin c = round(0.12 * min(272/2.72, 370/3.7)) = 12:
-        // a black 12px bleed border around a white interior must vanish,
-        // and the output must land on the edge remover's default size.
-        let mut img = image::RgbaImage::from_pixel(272, 370, image::Rgba([0, 0, 0, 255]));
-        for y in 12..358 {
-            for x in 12..260 {
+        // MPC proportions at 200 dpi: 546×743 (2.73031" × 3.71457").
+        // 1/8" from the height = round((743 / 3.58957) / 8) = 26px, so the
+        // crop is 494×691 and the half-height output is 346 tall.
+        // A black 26px bleed border around a white interior must vanish.
+        let mut img = image::RgbaImage::from_pixel(546, 743, image::Rgba([0, 0, 0, 255]));
+        for y in 26..717 {
+            for x in 26..520 {
                 img.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
             }
         }
@@ -1071,10 +1136,16 @@ mod tests {
             .unwrap();
         let out = mpcfill_trim(&png).expect("trim failed");
         let decoded = image::load_from_memory(&out).expect("decode failed");
-        assert_eq!(decoded.width(), MPC_TRIM_W);
-        assert_eq!(decoded.height(), MPC_TRIM_H);
-        // every surviving pixel comes from the white interior
-        assert!(decoded.to_rgba8().pixels().all(|p| p[0] == 255));
+        assert_eq!(decoded.height(), 346);
+        assert!((246..=248).contains(&decoded.width()), "{}", decoded.width());
+        let rgba = decoded.to_rgba8();
+        // rounded corners are transparent; edge and centre are opaque white
+        assert_eq!(rgba.get_pixel(0, 0)[3], 0);
+        assert_eq!(rgba.get_pixel(decoded.width() / 2, 2), &image::Rgba([255, 255, 255, 255]));
+        assert_eq!(
+            rgba.get_pixel(decoded.width() / 2, decoded.height() / 2),
+            &image::Rgba([255, 255, 255, 255])
+        );
     }
 
     #[test]

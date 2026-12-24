@@ -118,7 +118,8 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui, w: f32, h: f32) {
                 // content already laid out and the footer's reserve. Measure
                 // from the cursor: min_rect includes the forced min height.
                 let used = ui.cursor().min.y - ui.min_rect().top();
-                let flex_h = (h - 32.0 - used - 56.0).max(120.0);
+                // 100 reserves the copies stepper + Add row below the grid
+                let flex_h = (h - 32.0 - used - 100.0).max(120.0);
                 mpc_results(app, ui, flex_h);
             } else if picking {
                 // grid fills the card above the stepper row and the footer
@@ -297,6 +298,7 @@ fn clear_search(app: &mut App) {
 fn clear_mpc_results(app: &mut App) {
     app.mpc_hits.clear();
     app.mpc_group = None;
+    app.mpc_pick = None;
     app.mpc_searching = false;
 }
 
@@ -361,13 +363,15 @@ fn search_results(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// MPC Fill art results, two stages like the Scryfall search: a vertical
-/// list of matching card names, then — on click — a horizontal strip of
-/// that card's artworks. Strip hovering shows the delayed big preview;
-/// clicking an artwork downloads it into the deck.
+/// list of matching card names, then — on click — a grid of that card's
+/// artworks. Clicking an artwork only selects it (highlighted, like a
+/// printing); the copies stepper + Add to Deck row below the grid then
+/// downloads and crops it once, as `qty` duplicates.
 fn mpc_results(app: &mut App, ui: &mut egui::Ui, flex_h: f32) {
     let p = theme::palette(ui.ctx());
     let mut picked_group: Option<String> = None;
-    let mut picked_art: Option<String> = None; // identifier
+    let mut picked_art: Option<String> = None; // identifier to select
+    let mut add: Option<(String, u32)> = None; // (identifier, copies)
     let mut hover_info: Option<(String, String, String)> = None;
     let mut back = false;
 
@@ -446,16 +450,18 @@ fn mpc_results(app: &mut App, ui: &mut egui::Ui, flex_h: f32) {
                                 for hit in row {
                                     let downloading =
                                         app.mpc_art_inflight.contains(&hit.identifier);
+                                    let selected =
+                                        app.mpc_pick.as_deref() == Some(hit.identifier.as_str());
                                     let (rect, resp) = ui.allocate_exact_size(
                                         egui::vec2(card_w, row_h),
                                         egui::Sense::click(),
                                     );
                                     let hovered = resp.hovered();
-                                    if hovered || downloading {
+                                    if hovered || selected {
                                         ui.painter().rect_filled(
                                             rect,
                                             CornerRadius::same(9),
-                                            p.hover,
+                                            if selected { p.accent_soft } else { p.hover },
                                         );
                                     }
                                     let thumb =
@@ -483,6 +489,15 @@ fn mpc_results(app: &mut App, ui: &mut egui::Ui, flex_h: f32) {
                                             }
                                         }
                                     }
+                                    ui.painter().rect_stroke(
+                                        thumb,
+                                        CornerRadius::same(5),
+                                        Stroke::new(
+                                            if selected { 2.0 } else { 0.5 },
+                                            if selected { p.accent } else { p.hairline },
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
                                     let cap = Rect::from_min_max(
                                         egui::pos2(rect.left(), thumb.bottom() + 3.0),
                                         egui::pos2(rect.right(), rect.bottom()),
@@ -493,7 +508,7 @@ fn mpc_results(app: &mut App, ui: &mut egui::Ui, flex_h: f32) {
                                         Align2::LEFT_TOP,
                                         &hit.name,
                                         theme::beleren(10.0),
-                                        if hovered { p.text } else { p.weak },
+                                        if selected || hovered { p.text } else { p.weak },
                                     );
                                     cap_painter.text(
                                         cap.left_top() + egui::vec2(0.0, 13.0),
@@ -517,6 +532,26 @@ fn mpc_results(app: &mut App, ui: &mut egui::Ui, flex_h: f32) {
                             ui.add_space(GAP);
                         }
                     });
+
+                // same copies stepper + Add row as the printing picker
+                ui.add_space(8.0);
+                let pick = app.mpc_pick.clone();
+                let downloading_pick = pick
+                    .as_ref()
+                    .map_or(false, |id| app.mpc_art_inflight.contains(id));
+                let can_add = pick.is_some() && !downloading_pick;
+                ui.horizontal(|ui| {
+                    qty_stepper(ui, &mut app.mpc_qty);
+                    let w = ui.available_width();
+                    let btn = theme::primary_button(ui.ctx(), "Add to Deck", can_add);
+                    if ui
+                        .add_enabled(can_add, btn.min_size(egui::vec2(w, 28.0)))
+                        .clicked()
+                        && let Some(id) = pick
+                    {
+                        add = Some((id, app.mpc_qty.max(1)));
+                    }
+                });
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("mpc_groups")
@@ -539,19 +574,24 @@ fn mpc_results(app: &mut App, ui: &mut egui::Ui, flex_h: f32) {
     }
     if let Some(key) = picked_group {
         app.mpc_group = Some(key);
+        app.mpc_pick = None;
     }
     if let Some((identifier, title, sub)) = hover_info {
         app.hover_frame_target = Some(HoverTarget::Mpc(identifier));
         app.hover_frame_meta = Some((title, sub));
     }
-    if let Some(identifier) = picked_art
+    if let Some(identifier) = picked_art {
+        // selecting only; the Add row below the grid does the download
+        app.mpc_pick = Some(identifier);
+    }
+    if let Some((identifier, qty)) = add
         && let Some(hit) = app
             .mpc_hits
             .iter()
             .find(|h| h.identifier == identifier)
             .cloned()
     {
-        app.pick_mpc_art(&hit);
+        app.add_mpc_art(&hit, qty);
     }
 }
 
@@ -1095,10 +1135,12 @@ fn loose_row(ui: &mut egui::Ui, art: &LooseArt, idx: usize, actions: &mut DeckAc
         ui.painter()
             .rect_filled(rect, CornerRadius::same(8), p.hover);
     }
+
+    let inner = rect.shrink2(egui::vec2(6.0, 3.0));
     ui.scope_builder(
         egui::UiBuilder::new()
             .id_salt(("loose_row", idx))
-            .max_rect(rect.shrink2(egui::vec2(6.0, 3.0)))
+            .max_rect(inner)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             // same quantity stepper as deck rows
@@ -1117,48 +1159,24 @@ fn loose_row(ui: &mut egui::Ui, art: &LooseArt, idx: usize, actions: &mut DeckAc
                 actions.loose_set = Some((idx, q));
             }
 
-            // small painted image swatch
-            let (sw, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-            let sp = theme::palette(ui.ctx());
-            ui.painter()
-                .rect_filled(sw, CornerRadius::same(4), sp.field);
-            let inner = sw.shrink(5.0);
-            ui.painter().rect_stroke(
-                inner,
-                CornerRadius::same(1),
-                Stroke::new(1.0, sp.weak),
-                StrokeKind::Inside,
-            );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(inner.left() + 1.0, inner.bottom() - 1.0),
-                    egui::pos2(inner.center().x, inner.center().y),
-                ],
-                Stroke::new(0.8, sp.weak),
-            );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(inner.center().x, inner.center().y),
-                    egui::pos2(inner.right() - 1.0, inner.bottom() - 1.0),
-                ],
-                Stroke::new(0.8, sp.weak),
-            );
-            ui.painter().circle_filled(
-                egui::pos2(inner.right() - 3.0, inner.top() + 3.0),
-                1.3,
-                sp.weak,
+            // name directly after the stepper, same top offset as deck rows
+            let name_w = (ui.available_width() - 24.0).max(60.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(name_w, 32.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&art.name)
+                                .font(theme::beleren(12.5))
+                                .color(p.text),
+                        )
+                        .truncate(),
+                    );
+                },
             );
 
-            let name_w = (ui.available_width() - 24.0).max(60.0);
-            ui.add_sized(
-                egui::vec2(name_w, 20.0),
-                egui::Label::new(
-                    egui::RichText::new(&art.name)
-                        .font(theme::beleren(12.5))
-                        .color(p.text),
-                )
-                .truncate(),
-            );
             // fixed right edge so every row's × lines up in one column
             let close = ui.put(
                 egui::Rect::from_center_size(
@@ -1370,6 +1388,18 @@ fn view_bar(app: &mut App, ui: &mut egui::Ui) {
         );
 
         update_button(app, ui);
+
+        // hairline divider
+        let (line, _) = ui.allocate_exact_size(egui::vec2(9.0, 18.0), egui::Sense::hover());
+        ui.painter().line_segment(
+            [
+                egui::pos2(line.center().x, line.top() + 2.0),
+                egui::pos2(line.center().x, line.bottom() - 2.0),
+            ],
+            Stroke::new(1.0, p.hairline),
+        );
+
+        theme::theme_toggle_button(ui);
     });
 }
 
@@ -1976,7 +2006,7 @@ pub fn import_window(app: &mut App, ctx: &egui::Context) {
             ui.add_space(2.0);
             ui.label(
                 egui::RichText::new(
-                    "Paste a Moxfield export or a plain list — one card per line. \
+                    "Paste a deck export or a plain list — one card per line. \
                      mtgdecks.net blocks link import: paste its list (sideboard included)."
                 )
                     .font(theme::beleren(12.0))
@@ -2039,12 +2069,72 @@ pub fn import_window(app: &mut App, ctx: &egui::Context) {
                         Ok(text) => {
                             app.apply_import(&text);
                             app.import_link_url.clear();
-                            close = true;
+                            // stay open: progress / failures show below
                         }
                         Err(e) => app.log.push((false, format!("link import: {e}"))),
                     }
                 }
             });
+
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Deck links: Moxfield · Archidekt · MTGGoldfish (archetype pages)",
+                )
+                .font(theme::beleren(11.0))
+                .color(p.tertiary),
+            );
+
+            if let Some((done, total)) = app.import_progress {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(format!("Importing {done} of {total}…"))
+                        .font(theme::beleren(11.0))
+                        .color(p.weak),
+                );
+                ui.add_space(3.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 2.0, p.field);
+                let filled = Rect::from_min_size(
+                    rect.min,
+                    egui::vec2(rect.width() * done as f32 / total.max(1) as f32, 3.0),
+                );
+                ui.painter().rect_filled(filled, 2.0, p.accent);
+            }
+
+            if !app.import_failures.is_empty() {
+                ui.add_space(8.0);
+                let err_fill = Color32::from_rgba_unmultiplied(p.err.r(), p.err.g(), p.err.b(), 28);
+                let err_stroke =
+                    Color32::from_rgba_unmultiplied(p.err.r(), p.err.g(), p.err.b(), 110);
+                egui::Frame::new()
+                    .fill(err_fill)
+                    .stroke(Stroke::new(1.0, err_stroke))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("We couldn't find the following cards:")
+                                .font(theme::beleren(12.5))
+                                .color(p.err),
+                        );
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("import_failures")
+                            .max_height(110.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for name in &app.import_failures {
+                                    ui.label(
+                                        egui::RichText::new(name)
+                                            .font(theme::beleren(11.5))
+                                            .color(p.err),
+                                    );
+                                }
+                            });
+                    });
+            }
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -2053,7 +2143,7 @@ pub fn import_window(app: &mut App, ctx: &egui::Context) {
                     .clicked()
                 {
                     app.import_file();
-                    close = true;
+                    // stay open: progress / failures show above
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let has_text = !app.import_text.trim().is_empty();
@@ -2064,7 +2154,7 @@ pub fn import_window(app: &mut App, ctx: &egui::Context) {
                     {
                         let text = std::mem::take(&mut app.import_text);
                         app.apply_import(&text);
-                        close = true;
+                        // stay open: progress / failures show above
                     }
                     if ui
                         .add_sized(
@@ -2085,6 +2175,7 @@ pub fn import_window(app: &mut App, ctx: &egui::Context) {
 
     if close {
         app.import_open = false;
+        app.import_failures.clear();
     }
 }
 

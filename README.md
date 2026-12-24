@@ -5,8 +5,8 @@ Printable A4 proxy sheets for Magic: The Gathering cards, powered by [Scryfall](
 ## Features
 
 - **Card search** — type-ahead autocomplete against Scryfall; also search tokens (`type:token`) with colour identity and power/toughness.
-- **MPC Fill community art** — second search box over the MPC Fill database (alt arts, borderless, tokens). Two stages like the card search: matching card names first, then that card's artwork in a scrollable grid sized to the window. Clicking an art downloads its original.
-- **Bleed-edge trim** — MPC Fill files carry a black bleed border; every imported artwork is automatically cropped and normalised to 1490×2080, matching the default pass of [MPCFILL_Edge_remover](https://github.com/JohnnyEch0/MPCFILL_Edge_remover), before it touches the sheet.
+- **MPC Fill community art** — second search box over the MPC Fill database (alt arts, borderless, tokens). Two stages like the card search: matching card names first, then that card's artwork in a scrollable grid sized to the window. Clicking an art selects it; a copies stepper and Add to Deck row then download and crop it once, as duplicates.
+- **Bleed-edge trim** — MPC Fill files carry a black bleed border; every imported artwork is cropped exactly 1/8″ per side with rounded corners, matching [mpc-auto-crop](https://github.com/bwsinger/mpc-auto-crop), before it touches the sheet.
 - **Printing picker** — all unique-art printings of a card, newest first, in the same scrollable grid as MPC Fill, with delayed hover previews. Double-faced cards keep both faces.
 - **Deck paste** — paste a deck list (`[4x] Name (SET) #168`, Moxfield & co. exports, RTF) and resolve whole lists in one batched request.
 - **Deck rows** — quantity stepper on deck cards and on imported artwork (drag-and-dropped files or MPC Fill): `+`/`−` or type a count, and the sheet prints that many copies.
@@ -19,8 +19,8 @@ Grab the latest build from the [releases page](https://github.com/BrogliElettora
 
 | Platform | File | How to run |
 |----------|------|------------|
-| macOS (Apple Silicon) | `LeylinePrint-1.1.5-macos.dmg` | Open the DMG, drag the app to Applications. The app is not notarized, so on first launch right-click → **Open** to bypass Gatekeeper. |
-| Windows x64 | `LeylinePrint-1.1.5-windows-x86_64.zip` | Extract and run `leylineprint.exe`. No installer needed. |
+| macOS (Apple Silicon) | `LeylinePrint-1.1.6-macos.dmg` | Open the DMG, drag the app to Applications. The app is not notarized, so on first launch right-click → **Open** to bypass Gatekeeper. |
+| Windows x64 | `LeylinePrint-1.1.6-windows-x86_64.zip` | Extract and run `leylineprint.exe`. No installer needed. |
 
 An internet connection is required — card data and images are fetched from Scryfall and MPC Fill at runtime.
 
